@@ -1,4 +1,4 @@
--- CraftMarket 0.11.0: a crafting marketplace. Crafters set prices, buyers search and whisper.
+-- CraftMarket 0.11.1: a crafting marketplace. Crafters set prices, buyers search and whisper.
 local LOGO, GLOW = "Interface\\AddOns\\CraftMarket\\Icon", "Interface\\AddOns\\CraftMarket\\Glow"
 local window, me, filter, nearest = nil, nil, "", false
 local CreateWindow, UpdateMinimap, FindCrafters
@@ -8,6 +8,30 @@ local function Money(c)
     if not c then return "|cff808080not offered|r" end
     local function coin(n, name) return n .. "|TInterface\\MoneyFrame\\UI-" .. name .. "Icon:0|t " end
     return coin(math.floor(c / 10000), "Gold") .. coin(math.floor(c / 100) % 100, "Silver") .. coin(c % 100, "Copper")
+end
+
+-- gathering professions are left out
+local GATHERING = { [182] = "Herbalism", [186] = "Mining", [356] = "Fishing", [393] = "Skinning" }
+local function IsGathering(name)
+    for line, english in pairs(GATHERING) do
+        if name == english then return true end
+        local ok, info = pcall(C_TradeSkillUI.GetProfessionInfoBySkillLineID, line)
+        if ok and info and info.professionName == name then return true end
+    end
+    return false
+end
+
+-- the profession a recipe really belongs to (fallback if the game can't say), or nil for gathering.
+-- don't trust the open window for this: after switching it can still list the last profession's recipes
+local function ProfOf(id, fallback)
+    local ok, info = pcall(C_TradeSkillUI.GetProfessionInfoByRecipeID, id)
+    if ok and info then
+        local line, name = info.parentProfessionID, info.parentProfessionName
+        if not line or line == 0 or not name or name == "" then line, name = info.professionID, info.professionName end
+        if GATHERING[line or 0] then return nil end
+        if name and name ~= "" then return name end
+    end
+    if fallback and not IsGathering(fallback) then return fallback end
 end
 
 local function Wanted(r)
@@ -601,7 +625,11 @@ local function Receive(msg, sender)
     if part[1] == "P" then
         local map, x, y = tonumber(part[2]), tonumber(part[3]), tonumber(part[4])
         if map and x and y then
-            spots[sender] = { map = map, x = x, y = y, profs = { strsplit(",", part[5] or "") } }
+            local profs = {}
+            for _, prof in ipairs({ strsplit(",", part[5] or "") }) do
+                if not IsGathering(prof) then profs[#profs + 1] = prof end
+            end
+            spots[sender] = { map = map, x = x, y = y, profs = profs }
             UpdatePins()
         end
         return
@@ -610,8 +638,11 @@ local function Receive(msg, sender)
     local function money(v) v = tonumber(v) return v and v >= 0 and v or nil end
     if part[1] == "L" and #part >= 11 then
         local item = tonumber(part[6])
+        -- players on 0.11.0 can still send the wrong profession
+        local prof = ProfOf(tonumber(part[2]) or 0, part[4])
+        if not prof then return end
         found[key] = { who = sender, guild = part[12], map = tonumber(part[13]), x = tonumber(part[14]), y = tonumber(part[15]), zone = part[5], markup = tonumber(part[11]) or 0, turn = tonumber(part[16]),
-            r = { name = part[3], prof = part[4], item = item ~= 0 and item or nil, icon = tonumber(part[7]), mats = {} },
+            r = { name = part[3], prof = prof, item = item ~= 0 and item or nil, icon = tonumber(part[7]), mats = {} },
             f = { own = money(part[8]), incl = money(part[9]), mode = part[10] == "1" and "item" or nil, mats = {} } }
     elseif part[1] == "M" and found[key] then
         for item, qty, price in (part[3] or ""):gmatch("(%d+):(%d+):(%-?%d+)") do
@@ -1560,7 +1591,8 @@ local function Scan()
     if not prof then return end
     for _, id in ipairs(ui.GetAllRecipeIDs() or {}) do
         local recipe = ui.GetRecipeInfo(id)
-        if recipe and recipe.learned then
+        local own = recipe and recipe.learned and ProfOf(id, prof)
+        if own then
             local s = ui.GetRecipeSchematic(id, false)
             local mats = {}
             for _, slot in ipairs(s and s.reagentSlotSchematics or {}) do
@@ -1569,7 +1601,7 @@ local function Scan()
                     mats[#mats + 1] = { item = first.itemID, qty = slot.quantityRequired }
                 end
             end
-            me.recipes[id] = { name = recipe.name, prof = prof, item = s and s.outputItemID, icon = recipe.icon, mats = mats }
+            me.recipes[id] = { name = recipe.name, prof = own, item = s and s.outputItemID, icon = recipe.icon, mats = mats }
         end
     end
 end
@@ -1606,12 +1638,18 @@ events:SetScript("OnEvent", function(_, event, prefix, msg, _, sender)
         CraftMarketDB.chars[key] = me
         me.shop = me.shop or {}
         me.mapProfs = me.mapProfs or {}
+        -- 0.11.0 could save crafts under the wrong profession. Prices are kept separately, so
+        -- a craft removed here gets its price back when its profession window is next opened
+        for id, r in pairs(me.recipes) do
+            r.prof = ProfOf(id, r.prof)
+            if not r.prof then me.recipes[id] = nil end
+        end
         CreateOptions()
         local saved = 0
         for _, f in pairs(me.fees) do
             if f.own or f.incl or f.mats then saved = saved + 1 end
         end
-        print("CraftMarket 0.11.0 loaded. Saved fees found: " .. saved .. ". Type /cm to open it.")
+        print("CraftMarket 0.11.1 loaded. Saved fees found: " .. saved .. ". Type /cm to open it.")
         return
     end
     if not me then return end
