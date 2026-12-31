@@ -1,7 +1,7 @@
 ## Interface: 16001
 ## Title: CraftMarket
 ## Notes: Find crafters and set your crafting fees.
-## Version: 0.12.0
+## Version: 0.13.0
 ## IconTexture: Interface\AddOns\CraftMarket\Icon
 ## OptionalDeps: Auctionator
 ## SavedVariables: CraftMarketDB

@@ -1,9 +1,9 @@
--- CraftMarket 0.12.0: a crafting marketplace. Crafters set prices, buyers search and whisper.
+-- CraftMarket 0.13.0: a crafting marketplace. Crafters set prices, buyers search and whisper.
 local ART = "Interface\\AddOns\\CraftMarket\\"
 local LOGO, GLOW = ART .. "Icon", ART .. "Glow"
 local window, me, filter, nearest = nil, nil, "", false
 local CreateWindow, UpdateMinimap, FindCrafters
-local view, selected, Refresh = "buyer", {}, nil
+local view, selected, Refresh = "home", {}, nil
 
 local function Money(c)
     if not c then return "|cff808080not offered|r" end
@@ -11,28 +11,29 @@ local function Money(c)
     return coin(math.floor(c / 10000), "Gold") .. coin(math.floor(c / 100) % 100, "Silver") .. coin(c % 100, "Copper")
 end
 
--- gathering professions are left out
-local GATHERING = { [182] = "Herbalism", [186] = "Mining", [356] = "Fishing", [393] = "Skinning" }
-local function IsGathering(name)
-    for line, english in pairs(GATHERING) do
-        if name == english then return true end
+-- the only professions CraftMarket handles, by skill line so it also works in other languages: name and icon
+local PROF_ICONS = { [164] = { "Blacksmithing", "Trade_BlackSmithing" }, [165] = { "Leatherworking", "Trade_LeatherWorking" },
+    [171] = { "Alchemy", "Trade_Alchemy" }, [185] = { "Cooking", "INV_Misc_Food_15" }, [197] = { "Tailoring", "Trade_Tailoring" },
+    [202] = { "Engineering", "Trade_Engineering" }, [333] = { "Enchanting", "Trade_Engraving" } }
+local function IsCraft(name)
+    for line, p in pairs(PROF_ICONS) do
+        if name == p[1] then return true end
         local ok, info = pcall(C_TradeSkillUI.GetProfessionInfoBySkillLineID, line)
         if ok and info and info.professionName == name then return true end
     end
     return false
 end
 
--- the profession a recipe really belongs to (fallback if the game can't say), or nil for gathering.
+-- the profession a recipe really belongs to (fallback if the game can't say), or nil if it isn't one of ours.
 -- don't trust the open window for this: after switching it can still list the last profession's recipes
 local function ProfOf(id, fallback)
     local ok, info = pcall(C_TradeSkillUI.GetProfessionInfoByRecipeID, id)
     if ok and info then
         local line, name = info.parentProfessionID, info.parentProfessionName
         if not line or line == 0 or not name or name == "" then line, name = info.professionID, info.professionName end
-        if GATHERING[line or 0] then return nil end
-        if name and name ~= "" then return name end
+        if name and name ~= "" then return (PROF_ICONS[line or 0] or IsCraft(name)) and name or nil end
     end
-    if fallback and not IsGathering(fallback) then return fallback end
+    if fallback and IsCraft(fallback) then return fallback end
 end
 
 local function Wanted(r)
@@ -43,16 +44,6 @@ local function Wanted(r)
     if not quality then C_Item.RequestLoadItemDataByID(r.item) return false end
     return (quality == 3 or quality == 4) and bind == 2 and (classID == 2 or classID == 4) and minLevel >= 55
 end
-
-local function Recipes()
-    local list = {}
-    for id, r in pairs(me.recipes) do
-        if Wanted(r) then list[#list + 1] = { id = id, name = r.name } end
-    end
-    table.sort(list, function(a, b) return a.name < b.name end)
-    return list
-end
-
 
 local function ItemLook(id, fallbackName, fallbackIcon)
     if not id then return "|cff71d5ff" .. fallbackName .. "|r", fallbackIcon or 134400 end
@@ -71,6 +62,20 @@ local COLOR = {
     gold = { 0.95, 0.79, 0.36, 1 }, bright = { 1, 0.88, 0.5, 1 }, ink = { 0.14, 0.1, 0.02, 1 },
     text = { 0.94, 0.92, 0.87, 1 }, dim = { 0.72, 0.69, 0.78, 1 }, none = { 0, 0, 0, 0 },
 }
+
+-- the same picture always means the same thing
+local MARK = { home = "INV_Misc_Rune_01", find = "INV_Misc_Spyglass_03", shop = "INV_Misc_Coin_02", list = "INV_Misc_Note_01", options = "INV_Misc_Gear_01",
+    map = "INV_Misc_Map_01", prof = "INV_Misc_Book_09", kind = "INV_Sword_04", guild = "INV_Shirt_GuildTabard_01", coins = "INV_Misc_Coin_01",
+    time = "INV_Misc_PocketWatch_01", open = "INV_Misc_Key_03", letter = "INV_Letter_15", bag = "INV_Misc_Bag_10", crate = "INV_Crate_01",
+    star = "Interface\\TargetingFrame\\UI-RaidTargetingIcon_1" }
+
+-- a small picture inside a line of text
+local function Mark(icon, size)
+    size = size or 14
+    if icon == MARK.star then return "|T" .. icon .. ":" .. size .. "|t " end
+    if not icon:find("\\") then icon = "Interface\\Icons\\" .. icon end
+    return "|T" .. icon .. ":" .. size .. ":" .. size .. ":0:0:64:64:5:59:5:59|t "
+end
 
 local function Paint(f, fill, line)
     f:SetBackdropColor(unpack(fill))
@@ -126,6 +131,12 @@ local function ItemIcon(parent, x, y, size)
     edge:SetSize(size + 2, size + 2)
     local t = Icon(parent, x, y, size)
     t:SetTexCoord(0.07, 0.93, 0.07, 0.93)
+    function t:Move(left, top)
+        edge:ClearAllPoints()
+        edge:SetPoint("TOPLEFT", left - 1, top + 1)
+        self:ClearAllPoints()
+        self:SetPoint("TOPLEFT", left, top)
+    end
     function t:Look(icon, quality)
         self:SetTexture(icon)
         local q = quality and ITEM_QUALITY_COLORS[quality]
@@ -135,13 +146,18 @@ local function ItemIcon(parent, x, y, size)
 end
 
 -- kind: nil = quiet button, "main" = the one gold button on a page, "tab" = text with a line under it
-local function Button(parent, label, x, y, w, onClick, kind, h)
+-- mark: the picture in front of the label
+local function Button(parent, label, x, y, w, onClick, kind, h, mark)
     local b = Panel(parent, x, y, w, h or 24, "Button")
+    b.mark = mark
+    local setText = b.SetText
+    function b:SetText(s) setText(self, self.mark and s ~= "" and Mark(self.mark) .. s or s) end
     local t = b:CreateFontString(nil, "OVERLAY", kind == "main" and "GameFontHighlightMedium" or "GameFontHighlight")
     t:SetPoint("LEFT", 5, 0)
     t:SetPoint("RIGHT", -5, 0)
     t:SetWordWrap(false)
     b:SetFontString(t)
+    b.words = t
     local under
     if kind == "main" then t:SetShadowOffset(0, 0) end
     if kind == "tab" then
@@ -179,7 +195,24 @@ local function Arrow(b)
     t:SetSize(12, 12)
     t:SetTexture("Interface\\ChatFrame\\ChatFrameExpandArrow")
     t:SetRotation(-math.pi / 2)
+    b.words:SetPoint("RIGHT", -16, 0)
     return b
+end
+
+-- a big panel you can click; off = greyed out and does nothing
+local function Card(parent, x, y, w, h, onClick)
+    local b = Panel(parent, x, y, w, h, "Button")
+    local function look(over) Paint(b, over and COLOR.over or COLOR.panel, over and COLOR.violet or COLOR.line) end
+    b:SetScript("OnEnter", function() look(not b.off) end)
+    b:SetScript("OnLeave", function() look(false) end)
+    b:SetScript("OnClick", function() if not b.off then onClick(b) end end)
+    return b
+end
+
+local function Centered(parent, x, y, width, font, color, str)
+    local t = Text(parent, x, y, str, font, width, color)
+    t:SetJustifyH("CENTER")
+    return t
 end
 
 -- a text field; hint is the grey text shown while it's empty
@@ -260,6 +293,9 @@ local spots, lastAsk = {}, nil -- map spots crafters shared; the last search we 
 local profFilter, slotFilter, zoneFilter, maxPrice, whoFilter
 local withMats = false -- which price to compare: false = buyer brings mats, true = mats included
 local guildOnly = false
+-- which side is showing its profession tiles, and the profession picked in your own shop.
+-- picking.crafter starts empty: the first look at My shop decides, by whether anything is priced yet
+local picking, shopProf = { buyer = true }, nil
 
 -- how long a crafter usually takes; only the number is sent, so keep the order
 local TURN = { "Right away", "Within 10 min", "Within 30 min", "Within an hour", "Later today" }
@@ -277,6 +313,23 @@ end
 local function Priced(id)
     local r, f = me.recipes[id], me.fees[id]
     return r and f and (f.own or WithMats(r, f, me.markup or 0)) and true or false
+end
+
+-- your crafts, of one profession or all: the short list plus whatever you priced.
+-- a profession with nothing on the short list shows everything, so a low-level crafter never sees an empty page
+local function Recipes(prof)
+    local list, all, short = {}, {}, false
+    for id, r in pairs(me.recipes) do
+        if not prof or r.prof == prof then
+            local e, wanted = { id = id, name = r.name }, Wanted(r)
+            short = short or wanted
+            all[#all + 1] = e
+            if wanted or Priced(id) then list[#list + 1] = e end
+        end
+    end
+    if prof and not short then list = all end
+    table.sort(list, function(a, b) return a.name < b.name end)
+    return list
 end
 
 -- professions on your map pin: your choice, or the ones you have priced crafts in
@@ -380,16 +433,52 @@ local function Crafters()
     return people
 end
 
--- each profession's own icon, by skill line so it also works in other languages
-local PROF_ICONS = { [129] = { "First Aid", "Spell_Holy_SealOfSacrifice" }, [164] = { "Blacksmithing", "Trade_BlackSmithing" },
-    [165] = { "Leatherworking", "Trade_LeatherWorking" }, [171] = { "Alchemy", "Trade_Alchemy" }, [185] = { "Cooking", "INV_Misc_Food_15" },
-    [197] = { "Tailoring", "Trade_Tailoring" }, [202] = { "Engineering", "Trade_Engineering" }, [333] = { "Enchanting", "Trade_Engraving" } }
 local function ProfIcon(prof)
     for line, p in pairs(PROF_ICONS) do
         local ok, info = pcall(C_TradeSkillUI.GetProfessionInfoBySkillLineID, line)
         if prof == p[1] or (ok and info and info.professionName == prof) then return "Interface\\Icons\\" .. p[2] end
     end
     return LOGO
+end
+
+local PROF_ORDER = { 164, 333, 171, 197, 165, 202, 185 }
+local PROF_ABOUT = { [164] = "Weapons and plate", [333] = "Boosts for your gear", [171] = "Potions and transmutes", [197] = "Cloth armor and bags",
+    [165] = "Leather and mail armor", [202] = "Gadgets and explosives", [185] = "Food with bonuses" }
+local function ProfName(line)
+    local ok, info = pcall(C_TradeSkillUI.GetProfessionInfoBySkillLineID, line)
+    return ok and info and info.professionName or PROF_ICONS[line][1]
+end
+
+-- the professions this character has learned: skill line -> level; nil if the game can't say
+local function Learned()
+    if not GetProfessions then return nil end
+    local list = {}
+    for _, index in pairs({ GetProfessions() }) do
+        local _, _, rank, most, _, _, line = GetProfessionInfo(index)
+        if line then list[line] = (rank or 0) .. " / " .. (most or 0) end
+    end
+    return list
+end
+
+-- the profession tiles, four above three; onPick gets the profession's name and skill line
+local function Tiles(parent, y, onPick)
+    local tiles = {}
+    for i = 1, #PROF_ORDER do
+        local b = Card(parent, (i > 4 and 116 or 16) + (i - 1) % 4 * 200, y - math.floor((i - 1) / 4) * 172, 188, 160, function(self) onPick(self.prof, self.line) end)
+        b.icon = ItemIcon(b, 62, -20, 64)
+        b.name = Centered(b, 8, -98, 172, "GameFontHighlightMedium")
+        b.sub = Centered(b, 8, -122, 172, nil, COLOR.dim)
+        function b:Look(line, sub, off)
+            self.line, self.prof, self.off = line, ProfName(line), off
+            self.icon:Look(ProfIcon(self.prof))
+            self.icon:SetDesaturated(off and true or false)
+            self:SetAlpha(off and 0.45 or 1)
+            self.name:SetText(self.prof)
+            self.sub:SetText(sub)
+        end
+        tiles[i] = b
+    end
+    return tiles
 end
 
 local UpdatePins, OpenCrafter
@@ -408,10 +497,13 @@ local function MapMenu()
     end)
 end
 
--- above the map's own shading but under all of its icons, so flight points and quests stay on top
-local function PinLevel()
-    local ok, level = pcall(function() return WorldMapFrame:GetPinFrameLevelsManager():GetValidFrameLevel("PIN_FRAME_LEVEL_MAP_HIGHLIGHT") end)
-    return (ok and type(level) == "number" and level > 0 and level or 2008) + 1
+-- crafters sit above the map's own shading but under all of its icons, so flight points and quests stay on top;
+-- your own badge goes above everything, or your arrow would hide it
+local function PinLevel(mine)
+    local ok, level = pcall(function()
+        return WorldMapFrame:GetPinFrameLevelsManager():GetValidFrameLevel(mine and "PIN_FRAME_LEVEL_GROUP_MEMBER" or "PIN_FRAME_LEVEL_MAP_HIGHLIGHT")
+    end)
+    return (ok and type(level) == "number" and level > 0 and level or mine and 2990 or 2008) + 1
 end
 
 -- a round profession badge with a light that circles it
@@ -450,8 +542,8 @@ local function CreatePin(canvas)
     turn:SetOrigin("CENTER", 0, 0)
     turn:SetDuration(2)
     turn:SetSmoothing("IN_OUT")
-    p.count = p:CreateFontString(nil, "OVERLAY", "NumberFontNormal")
-    p.count:SetPoint("BOTTOMRIGHT", 6, -5)
+    p.count = p:CreateFontString(nil, "OVERLAY", "NumberFontNormalSmall")
+    p.count:SetPoint("BOTTOMRIGHT", 5, -4)
     p:SetScript("OnEnter", function(self)
         GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
         GameTooltip:AddLine(#self.lines > 1 and #self.lines .. " crafters" or "Crafter")
@@ -472,6 +564,7 @@ local function CreatePin(canvas)
     return p
 end
 
+local PIN_SIZE = 1.7 -- badges are drawn at 26, so 44 on screen
 local pinScale -- the map zoom the pins were last drawn for
 function UpdatePins()
     if not CraftMarketDB or not WorldMapFrame or not WorldMapFrame:IsShown() then return end
@@ -498,8 +591,9 @@ function UpdatePins()
             if x then c.px, c.py, c.fav = x * w, y * h, CraftMarketDB.favs[who] and true or false list[#list + 1] = c end
         end
     end
-    -- favourites first, then by name, so pins don't swap places while you zoom
+    -- you first, then favourites, then by name, so pins don't swap places while you zoom
     table.sort(list, function(a, b)
+        if (a.who == "You") ~= (b.who == "You") then return a.who == "You" end
         if a.fav ~= b.fav then return a.fav end
         return a.who < b.who
     end)
@@ -507,12 +601,13 @@ function UpdatePins()
     for _, c in ipairs(list) do
         local g
         for _, o in ipairs(groups) do
-            if (o.px - c.px) ^ 2 + (o.py - c.py) ^ 2 < 24 ^ 2 then g = o break end
+            if (o.px - c.px) ^ 2 + (o.py - c.py) ^ 2 < 38 ^ 2 then g = o break end
         end
         if not g then
             g = { px = c.px, py = c.py, fav = c.fav, lines = {}, people = {}, profs = {} }
             groups[#groups + 1] = g
         end
+        g.fav = g.fav or c.fav
         local profs = {}
         for prof, n in pairs(c.profs) do
             profs[#profs + 1] = prof
@@ -540,11 +635,12 @@ function UpdatePins()
         p.glow:SetShown(glow)
         if g.fav then p.glow:SetVertexColor(1, 1, 0.85) else p.glow:SetVertexColor(1, 0.82, 0.45) end
         -- same size on screen at every zoom; favourites are a little bigger
-        local scale = (g.fav and 1.2 or 1) / pinScale
-        p:SetFrameLevel(PinLevel())
+        local scale = PIN_SIZE * (g.fav and 1.2 or 1) / pinScale
+        local mine = g.people[1] == "You"
+        p:SetFrameLevel(PinLevel(mine))
         p:SetScale(scale)
         p:ClearAllPoints()
-        p:SetPoint("CENTER", canvas, "TOPLEFT", g.px / pinScale / scale, -g.py / pinScale / scale)
+        p:SetPoint("CENTER", canvas, "TOPLEFT", g.px / pinScale / scale, (mine and 36 or 0) / pinScale / scale - g.py / pinScale / scale) -- yours floats above your arrow
         p:Show()
         if glow and not p.spin:IsPlaying() then p.spin:Play() end
     end
@@ -609,7 +705,7 @@ local function ScanAH()
 end
 
 local function ScanButton(parent, x, y, w, h)
-    local b = Button(parent, "", x, y, w, ScanAH, nil, h)
+    local b = Button(parent, "", x, y, w, ScanAH, nil, h, MARK.coins)
     b.room = w - 2
     b.fill = b:CreateTexture(nil, "ARTWORK")
     b.fill:SetPoint("TOPLEFT", 1, -1)
@@ -638,9 +734,11 @@ function FindCrafters(text)
     text = strtrim(((text or ""):gsub("[~|]", " "))):lower()
     local focus = GetCurrentKeyBoardFocus()
     if focus then focus:ClearFocus() end
+    picking.buyer = false
     local since = lastAsk and GetTime() - lastAsk.time or 99
     if since < 2 or (since < 15 and lastAsk.text == text) then
         print("CraftMarket: already asking, give it a few seconds.")
+        Refresh()
         return
     end
     lastAsk = { text = text, time = GetTime() }
@@ -707,7 +805,7 @@ local function Receive(msg, sender)
         if map and x and y then
             local profs = {}
             for _, prof in ipairs({ strsplit(",", part[5] or "") }) do
-                if not IsGathering(prof) then profs[#profs + 1] = prof end
+                if IsCraft(prof) then profs[#profs + 1] = prof end
             end
             spots[sender] = { map = map, x = x, y = y, profs = profs }
             UpdatePins()
@@ -749,7 +847,7 @@ local function Listings()
     local all, out, zone = {}, {}, GetZoneText()
     for id, f in pairs(me.fees) do
         local r = me.recipes[id]
-        if r and Wanted(r) then
+        if r and (Wanted(r) or Priced(id)) then
             all[#all + 1] = { key = "me#" .. id, who = me.available ~= false and "You" or "You (shop closed)", zone = zone, r = r, f = f, markup = me.markup or 0, turn = me.turn }
         end
     end
@@ -787,6 +885,11 @@ local function List(page, y, h, step)
     scroll:SetScrollChild(content)
     content.cards = {}
     content.step = step
+    function content:Place(top, height)
+        scroll:ClearAllPoints()
+        scroll:SetPoint("TOPLEFT", 16, top)
+        scroll:SetSize(390, height)
+    end
     return content
 end
 
@@ -947,9 +1050,39 @@ local function PricedCount()
     return n
 end
 
+-- "Select your profession": the ones you know come first, the rest are greyed out
+local function DrawShopTiles(c)
+    local known, total, priced = Learned(), {}, {}
+    for id, r in pairs(me.recipes) do
+        total[r.prof] = (total[r.prof] or 0) + 1
+        if Priced(id) then priced[r.prof] = (priced[r.prof] or 0) + 1 end
+    end
+    local yours, others = {}, {}
+    for _, line in ipairs(PROF_ORDER) do
+        local list = (total[ProfName(line)] or not known or known[line]) and yours or others
+        list[#list + 1] = line
+    end
+    for i, tile in ipairs(c.tiles) do
+        local line = yours[i] or others[i - #yours]
+        local prof = ProfName(line)
+        local n = total[prof]
+        tile:Look(line, n and n .. (n == 1 and " craft" or " crafts") .. (priced[prof] and ", " .. priced[prof] .. " priced" or "")
+            or i > #yours and "Not learned" or known and "Skill " .. known[line] or "Click to open", i > #yours)
+    end
+    c.pickLine:SetText(#yours > 0 and "Pick one to set your prices. You can add your other professions later."
+        or "You haven't learned a crafting profession yet. It lights up here once you do.")
+    c.all:SetShown(next(me.recipes) ~= nil)
+end
+
 local function DrawCrafter()
     local c, cards = window.crafter, {}
     local n, open = PricedCount(), me.available ~= false
+    if picking.crafter == nil then picking.crafter = n == 0 end
+    c.picker:SetShown(picking.crafter)
+    c.work:SetShown(not picking.crafter)
+    if picking.crafter then DrawShopTiles(c) return end
+    c.prof.mark = shopProf and ProfIcon(shopProf) or MARK.prof
+    c.prof:SetText(shopProf or "All professions")
     -- new crafters see three steps; after that, whether the shop is open
     c.status:SetShown(n > 0)
     c.about:SetShown(n > 0)
@@ -957,26 +1090,35 @@ local function DrawCrafter()
     c.about:SetText(open and "Buyers can find your " .. n .. (n == 1 and " priced craft" or " priced crafts") .. " while you're online."
         or "Nobody can see your crafts or your map pin.")
     c.open:SetText(open and "Close shop" or "Open shop")
-    local done = { next(me.recipes) ~= nil, n > 0, open }
+    local read = false -- have we seen this profession's recipes yet?
+    for _, r in pairs(me.recipes) do read = read or not shopProf or r.prof == shopProf end
+    local done = { read, n > 0, open }
     for i, step in ipairs(c.steps) do
         step:SetShown(n == 0)
         step:SetText((done[i] and "|TInterface\\RaidFrame\\ReadyCheck-Ready:14|t " or i .. ". ") .. step.label)
         step:SetTextColor(unpack(done[i] and COLOR.dim or COLOR.text))
     end
-    for _, e in ipairs(Recipes()) do
+    local listed = false
+    for _, e in ipairs(Recipes(shopProf)) do
         local r, f = me.recipes[e.id], me.fees[e.id]
+        listed = listed or e.id == selected.crafter
         local title, icon, quality = ItemLook(r.item, r.name, r.icon)
         local priced = Priced(e.id)
         local incl = priced and WithMats(r, f, me.markup or 0)
-        cards[#cards + 1] = { key = e.id, title = title, icon = icon, quality = quality, item = r.item, spell = e.id, sub = r.prof,
+        cards[#cards + 1] = { key = e.id, title = title, icon = icon, quality = quality, item = r.item, spell = e.id, sub = Mark(ProfIcon(r.prof), 12) .. r.prof,
             price = priced and Short(f.own or incl) or "|cff808080Not priced|r",
             alt = priced and (f.own and (incl and "Incl. mats: " .. Short(incl) or "fee only") or "mats included") or "" }
     end
-    if not me.recipes[selected.crafter] then selected.crafter = cards[1] and cards[1].key end
+    if not listed then selected.crafter = cards[1] and cards[1].key end
     Fill(c.list, cards, "crafter")
     c.empty:SetShown(#cards == 0)
-    c.empty:SetText(next(me.recipes) and "None of your recipes are on the short list.\nClick 'All recipes: off' above to see everything you can make."
-        or "Open your profession window once.\nCraftMarket reads your recipes for you.")
+    c.empty:SetText(read and "None of your recipes are on the short list.\nClick 'All recipes: off' above to see everything you can make."
+        or "Open your " .. (shopProf or "profession") .. " window once.\nCraftMarket reads your recipes for you.")
+    c.openProf:SetShown(#cards == 0 and not read and shopProf ~= nil)
+    if shopProf then
+        c.openProf.mark = ProfIcon(shopProf)
+        c.openProf:SetText("Open " .. shopProf)
+    end
     local d, id = c.detail, selected.crafter
     d:SetShown(id ~= nil)
     if not id then return end
@@ -984,7 +1126,7 @@ local function DrawCrafter()
     local title, icon, quality = ItemLook(r.item, r.name, r.icon)
     d.title:SetText(title)
     d.icon:Look(icon, quality)
-    d.sub:SetText(r.prof)
+    d.sub:SetText(Mark(ProfIcon(r.prof), 12) .. r.prof)
     d.item, d.spell = r.item, id
     d.suggest:SetText(Suggestion(r))
     d.own:Set(f.own)
@@ -996,7 +1138,7 @@ local function DrawCrafter()
     d.markup:SetShown(item)
     d.markup:SetText(tostring(me.markup or 0))
     d.markup:SetCursorPosition(0)
-    d.priceLabel:SetText(item and "Markup % (all your crafts)" or "Price with mats")
+    d.priceLabel:SetText(item and "Markup % (all your crafts)" or Mark(MARK.crate) .. "Price with mats")
     DrawMats(d, r, f, item, false)
     d.total:SetText(TotalLine(r, f, me.markup or 0))
 end
@@ -1004,7 +1146,8 @@ end
 local function Name(who) return Ambiguate and Ambiguate(who, "none") or who end
 
 local function DrawEmpty(e)
-    local filtered = profFilter or slotFilter or zoneFilter or maxPrice or favOnly or guildOnly or whoFilter
+    local narrowed = slotFilter or zoneFilter or maxPrice or favOnly or guildOnly or whoFilter
+    local filtered = profFilter or narrowed
     local title, line, action
     if not lastAsk then
         title, line, action = "What do you need crafted?", "Type it above and press Enter, or look at everything crafters offer right now.", "Browse all crafts"
@@ -1012,6 +1155,8 @@ local function DrawEmpty(e)
         title, line = "Ready to search", "Press Enter to ask crafters about this."
     elseif GetTime() - lastAsk.time < 15 then
         title, line = "Asking crafters...", "Answers usually arrive within a few seconds."
+    elseif profFilter and not narrowed and filter == "" then
+        title, line, action = "No " .. profFilter .. " crafters found right now", "Try another profession, or come back a little later.", "Pick another profession"
     elseif filtered then
         title, line, action = "Nobody online matches this right now", "Your filters may be hiding some crafters.", "Clear filters"
     else
@@ -1020,12 +1165,76 @@ local function DrawEmpty(e)
     e.title:SetText(title)
     e.line:SetText(line)
     e.action:SetShown(action ~= nil)
+    e.action.does = action
+    e.action.mark = action == "Pick another profession" and MARK.prof or action == "Browse all crafts" and MARK.find or nil
     e.action:SetText(action or "")
+end
+
+-- the kinds of craft in the chosen profession, as small tiles above the results: all, the biggest, and a menu for the rest
+local function DrawKinds(b, all)
+    local counts, icons, kinds, total = {}, {}, {}, 0
+    for _, l in ipairs(profFilter and all or {}) do
+        if l.r.prof == profFilter and (l.f.own or WithMats(l.r, l.f, l.markup)) then
+            local kind = Category(l.r)
+            if not counts[kind] then
+                counts[kind], kinds[#kinds + 1] = 0, kind
+                icons[kind] = select(2, ItemLook(l.r.item, l.r.name, l.r.icon))
+            end
+            counts[kind], total = counts[kind] + 1, total + 1
+        end
+    end
+    local show = #kinds > 1
+    if show then b.list:Place(-222, 362) else b.list:Place(-166, 418) end
+    table.sort(kinds, function(x, y)
+        if counts[x] ~= counts[y] then return counts[x] > counts[y] end
+        return x < y
+    end)
+    local slots = { { label = "All", icon = profFilter and ProfIcon(profFilter), n = total } }
+    local more = #kinds > 4
+    for i = 1, more and 3 or #kinds do slots[#slots + 1] = { label = kinds[i], value = kinds[i], icon = icons[kinds[i]], n = counts[kinds[i]] } end
+    if more then
+        -- a kind picked from the menu takes the last tile, so you always see what is chosen
+        local seen = not slotFilter or not counts[slotFilter]
+        for _, s in ipairs(slots) do seen = seen or s.value == slotFilter end
+        if not seen then slots[4] = { label = slotFilter, value = slotFilter, icon = icons[slotFilter], n = counts[slotFilter] } end
+        slots[5] = { label = "More...", icon = "Interface\\Icons\\" .. MARK.prof, menu = true }
+    end
+    local w = #slots > 4 and 74 or 94 -- fewer tiles leave room for longer names
+    for i, tile in ipairs(b.kinds) do
+        local s = show and slots[i]
+        tile:SetShown(s and true or false)
+        if s then
+            tile.slot = s
+            tile:ClearAllPoints()
+            tile:SetPoint("TOPLEFT", 16 + (i - 1) * (w + (w == 74 and 5 or 4)), -166)
+            tile:SetSize(w, 50)
+            tile.icon:Move((w - 24) / 2, -5)
+            tile.name:SetWidth(w - 6)
+            tile.icon:Look(s.icon)
+            tile.name:SetText(s.label)
+            tile:SetOn(not s.menu and s.value == slotFilter)
+        end
+    end
 end
 
 local function DrawBuyer()
     local b = window.buyer
-    local list, cards, chosen = Listings(), {}, nil
+    b.picker:SetShown(picking.buyer)
+    b.results:SetShown(not picking.buyer)
+    local list, all = Listings()
+    local cards, chosen = {}, nil
+    if picking.buyer then
+        local offers = {}
+        for _, l in ipairs(lastAsk and all or {}) do
+            if l.f.own or WithMats(l.r, l.f, l.markup) then offers[l.r.prof] = (offers[l.r.prof] or 0) + 1 end
+        end
+        for i, line in ipairs(PROF_ORDER) do
+            local n = offers[ProfName(line)]
+            b.tiles[i]:Look(line, n and n .. (n == 1 and " offer found" or " offers found") or PROF_ABOUT[line])
+        end
+        return
+    end
+    DrawKinds(b, all)
     for _, l in ipairs(list) do
         if l.key == b.list.picked then chosen = l end
     end
@@ -1036,16 +1245,17 @@ local function DrawBuyer()
         local incl = WithMats(l.r, l.f, l.markup)
         cards[#cards + 1] = { key = l.key, title = title, icon = icon, quality = quality, item = l.r.item, spell = tonumber(l.key:match("#(%d+)$")),
             sub = (CraftMarketDB.favs[l.who] and "|TInterface\\TargetingFrame\\UI-RaidTargetingIcon_1:12|t " or "") .. Name(l.who) .. " - " .. l.zone,
-            turn = TURN[l.turn or 0] or "Time not given",
+            turn = Mark(MARK.time, 12) .. (TURN[l.turn or 0] or "Time not given"),
             price = Short(PriceOf(l)), alt = withMats and "My mats: " .. Short(l.f.own) or "Incl. mats: " .. Short(incl) }
     end
     Fill(b.list, cards, "buyer")
     b.empty:SetShown(#cards == 0)
     b.who:SetShown(whoFilter ~= nil)
     b.who:SetText(whoFilter and "Only " .. Name(whoFilter) .. " - show everyone" or "")
+    b.back:SetShown(not whoFilter)
     b.count:SetShown(#cards > 0 and not whoFilter)
     b.sort:SetShown(#cards > 0)
-    b.count:SetText(#cards .. (#cards == 1 and " result" or " results") .. (lastAsk and GetTime() - lastAsk.time < 6 and ", still asking..." or ""))
+    b.count:SetText(#cards .. (#cards == 1 and " result" or " results") .. (lastAsk and GetTime() - lastAsk.time < 6 and ", asking..." or ""))
     if #cards == 0 then DrawEmpty(b.empty) end
     local d = b.detail
     d:SetShown(chosen ~= nil)
@@ -1057,11 +1267,12 @@ local function DrawBuyer()
     d.title:SetText(title)
     d.icon:Look(icon, quality)
     d.sub:SetText(Name(chosen.who) .. " - " .. Location(chosen))
-    d.turn:SetText("Usually takes: " .. (TURN[chosen.turn or 0] or "not given"))
+    d.turn:SetText(Mark(MARK.time, 12) .. "Usually takes: " .. (TURN[chosen.turn or 0] or "not given"))
     d.ownValue:SetText(Short(f.own))
     d.inclValue:SetText(Short((WithMats(r, f, chosen.markup))))
     DrawMats(d, r, f, false, f.mode == "item")
     d.total:SetText(WithMats(r, f, chosen.markup) and TotalLine(r, f, chosen.markup) or "")
+    d.main.mark = mine and MARK.shop or MARK.letter
     d.main:SetText(mine and "Edit in My shop" or "Whisper " .. Name(chosen.who))
     d.fav:SetShown(not mine)
     d.fav:SetOn(CraftMarketDB.favs[chosen.who] and true or false)
@@ -1071,6 +1282,16 @@ end
 
 local DrawShop
 
+local function DrawHome()
+    local h, offers, items = window.home, 0, 0
+    for _ in pairs(found) do offers = offers + 1 end
+    for _ in pairs(me.shop) do items = items + 1 end
+    h.buy.status:SetText(offers > 0 and offers .. (offers == 1 and " offer" or " offers") .. " found so far" or "Find a crafter")
+    local n = PricedCount()
+    h.sell.status:SetText(n == 0 and "Set up my shop" or (me.available ~= false and "Shop open, " or "Shop closed, ") .. n .. (n == 1 and " craft priced" or " crafts priced"))
+    h.list.line:SetText(items == 0 and "Keeps track of the materials you still need." or items .. (items == 1 and " material" or " materials") .. " on your list")
+end
+
 function Refresh()
     if not window or not window:IsShown() then return end
     for key, tab in pairs(window.tabs) do
@@ -1078,7 +1299,7 @@ function Refresh()
         tab:SetOn(view == key)
     end
     for _, sync in ipairs(window.sync) do sync() end
-    if view == "crafter" then DrawCrafter() elseif view == "buyer" then DrawBuyer() end
+    if view == "crafter" then DrawCrafter() elseif view == "buyer" then DrawBuyer() elseif view == "home" then DrawHome() end
     DrawShop()
 end
 
@@ -1104,7 +1325,7 @@ local function ProfMenu(owner)
         local list = MyProfs()
         if #list == 0 then root:CreateButton("Open a profession window first", function() end) end
         for _, prof in ipairs(list) do
-            root:CreateCheckbox(prof, function() return OnMap(prof) end, function()
+            root:CreateCheckbox(Mark(ProfIcon(prof), 16) .. prof, function() return OnMap(prof) end, function()
                 me.mapProfs[prof] = not OnMap(prof)
                 Changed()
             end)
@@ -1241,7 +1462,7 @@ local function OpenShop()
         small:SetPoint("LEFT", 30, 0)
         small:SetFrameStrata("DIALOG")
         Movable(small, "smallPos")
-        Text(small, 16, -14, "Shopping list", "GameFontHighlightLarge")
+        Text(small, 16, -14, Mark(MARK.list, 18) .. "Shopping list", "GameFontHighlightLarge")
         Text(small, 16, -38, "Click a material to search the auction house.", "GameFontHighlightSmall", nil, COLOR.dim)
         ShopList(small, 16, -58, 300, 276)
         Button(small, "Clear list", 16, -364, 100, function() wipe(me.shop) DrawShop() end)
@@ -1283,28 +1504,64 @@ local function ShowOnMap(l)
     if open then open(l.map) else print("CraftMarket: " .. Name(l.who) .. " is in " .. Location(l) .. ".") end
 end
 
-local function BuildBuyer(b)
-    local function ask() FindCrafters(b.search:GetText()) end
-    b.search = Box(b, 16, -58, 656, 40, "Which craft do you need? For example: Crusader", function(self)
+-- the landing page: buy or sell
+local function BuildHome(h, go)
+    Centered(h, 16, -96, 788, "GameFontHighlightLarge", nil, "Welcome to CraftMarket")
+    Centered(h, 16, -122, 788, nil, COLOR.dim, "What would you like to do?")
+    local function Choice(x, icon, title, line, key)
+        local b = Card(h, x, -160, 388, 270, function() go(key) end)
+        b.icon = ItemIcon(b, 150, -36, 88)
+        b.icon:Look("Interface\\Icons\\" .. icon)
+        Centered(b, 14, -146, 360, "GameFontHighlightLarge", nil, title)
+        Centered(b, 14, -174, 360, nil, COLOR.dim, line)
+        b.status = Centered(b, 14, -216, 360, "GameFontHighlightMedium", COLOR.gold)
+        return b
+    end
+    h.buy = Choice(16, MARK.find, "I need something crafted", "Pick a profession, compare prices and message a crafter.", "buyer")
+    h.sell = Choice(416, MARK.shop, "I'm a crafter", "Set your prices once and let buyers come to you.", "crafter")
+    h.list = Card(h, 16, -442, 788, 68, function() go("shopping") end)
+    ItemIcon(h.list, 16, -15, 38):Look("Interface\\Icons\\" .. MARK.list)
+    Text(h.list, 70, -17, "Shopping list", "GameFontHighlightMedium", 400)
+    h.list.line = Text(h.list, 70, -38, "", nil, 600, COLOR.dim)
+end
+
+local function BuildBuyer(page)
+    local b = page
+    local function ask() FindCrafters(page.search:GetText()) end
+    page.search = Box(page, 16, -58, 656, 40, "Which craft do you need? For example: Crusader", function(self, userInput)
         filter = strtrim(self:GetText()):lower()
+        if userInput and filter ~= "" then picking.buyer = false end
         Refresh()
     end, 36, "GameFontHighlightMedium")
-    b.search:SetScript("OnEnterPressed", ask)
-    Button(b, "Search", 680, -58, 124, ask, "main", 36)
+    page.search:SetScript("OnEnterPressed", ask)
+    Button(page, "Search", 680, -58, 124, ask, "main", 36, MARK.find)
+
+    -- step one: the profession tiles. Step two, the results, is everything below
+    page.picker = CreateFrame("Frame", nil, page)
+    page.picker:SetAllPoints()
+    Centered(page.picker, 16, -112, 788, "GameFontHighlightLarge", nil, "What do you need crafted?")
+    Centered(page.picker, 16, -136, 788, nil, COLOR.dim, "Pick a profession, or type a name above and press Enter.")
+    page.tiles = Tiles(page.picker, -164, function(prof) page.pick(prof) end)
+    Button(page.picker, "Browse all crafts", 310, -516, 200, function() page.pick(nil) end, nil, 30, MARK.find)
+
+    page.results = CreateFrame("Frame", nil, page)
+    page.results:SetAllPoints()
+    local r = page.results
 
     -- one quiet row of filters; an active one turns purple
     local resets = {}
-    local function Menu(x, w, all, values, set)
+    local function Menu(x, w, all, mark, values, set, look)
         local button
         local function choose(label, value)
             set(value)
+            button.mark = value and look and look(value) or mark
             button:SetText(label)
             button:SetOn(value ~= nil)
         end
-        button = Arrow(Button(b, all, x, -102, w, function()
+        local function open()
             MenuUtil.CreateContextMenu(button, function(_, root)
                 local function pick(label, value)
-                    root:CreateButton(label, function() choose(label, value) Refresh() end)
+                    root:CreateButton((value and look and Mark(look(value), 16) or "") .. label, function() choose(label, value) Refresh() end)
                 end
                 pick(all, nil)
                 local seen, names = {}, {}
@@ -1315,63 +1572,100 @@ local function BuildBuyer(b)
                 table.sort(names)
                 for _, v in ipairs(names) do pick(v, v) end
             end)
-        end))
+        end
+        button = Arrow(Button(r, all, x, -102, w, open, nil, nil, mark))
         local function reset() choose(all, nil) end
         resets[#resets + 1] = reset
-        return reset
+        return reset, choose, open
     end
-    Menu(16, 110, "Any zone", function(l) return l.zone end, function(v) zoneFilter = v end)
-    local resetType
-    Menu(132, 124, "Any profession", function(l) return l.r.prof end, function(v)
+    Menu(16, 112, "Any zone", MARK.map, function(l) return l.zone end, function(v) zoneFilter = v end)
+    local resetType, chooseType, openTypes
+    local _, chooseProf = Menu(132, 138, "Any profession", MARK.prof, function(l) return l.r.prof end, function(v)
         profFilter = v
         if resetType then resetType() end
-    end)
-    resetType = Menu(262, 96, "Any type", function(l)
+    end, ProfIcon)
+    resetType, chooseType, openTypes = Menu(274, 96, "Any type", MARK.kind, function(l)
         if not profFilter or l.r.prof == profFilter then return Category(l.r) end
     end, function(v) slotFilter = v end)
-    b.max = Box(b, 364, -102, 78, 6, "Max gold", function(self)
+    b.max = Box(r, 374, -102, 72, 6, "Max gold", function(self)
         local gold = tonumber(self:GetText())
         maxPrice = gold and gold * 10000 or nil
         Refresh()
     end)
-    b.max:SetSize(78, 24)
+    b.max:SetSize(72, 24)
     b.max:SetNumeric(true)
     resets[#resets + 1] = function() b.max:SetText("") end
-    local fav = Button(b, "Favourites", 448, -102, 84, function(self)
+    local fav = Button(r, "Favourites", 450, -102, 94, function(self)
         favOnly = not favOnly
         self:SetOn(favOnly)
         Refresh()
-    end)
-    local guild = Button(b, "My guild", 538, -102, 74, function(self)
+    end, nil, nil, MARK.star)
+    local guild = Button(r, "My guild", 548, -102, 84, function(self)
         guildOnly = not guildOnly
         self:SetOn(guildOnly)
         Refresh()
-    end)
+    end, nil, nil, MARK.guild)
     resets[#resets + 1] = function()
         favOnly, guildOnly = false, false
         fav:SetOn(false)
         guild:SetOn(false)
     end
-    Button(b, "Prices: I bring the mats", 618, -102, 186, function(self)
+    Button(r, "Prices: I bring the mats", 636, -102, 168, function(self)
         withMats = not withMats
+        self.mark = withMats and MARK.crate or MARK.bag
         self:SetText(withMats and "Prices: mats included" or "Prices: I bring the mats")
         Refresh()
-    end)
+    end, nil, nil, MARK.bag)
 
-    b.count = Text(b, 16, -142, "", nil, 240, COLOR.dim)
+    -- picking a profession starts a fresh search; answers from the last minute are used again
+    function b.pick(prof)
+        local focus = GetCurrentKeyBoardFocus()
+        if focus then focus:ClearFocus() end
+        b.search:SetText("")
+        b.reset()
+        if prof then chooseProf(prof, prof) end
+        picking.buyer, b.list.picked = false, nil
+        if lastAsk and lastAsk.text == "" and GetTime() - lastAsk.time < 60 then Refresh() else FindCrafters("") end
+    end
+    b.back = Button(r, "Professions", 16, -136, 112, function()
+        b.search:SetText("")
+        b.reset()
+        picking.buyer = true
+        Refresh()
+        b.fade:Play()
+    end, nil, nil, MARK.prof)
+    b.count = Text(r, 138, -142, "", nil, 144, COLOR.dim)
+    b.kinds = {}
+    for i = 1, 5 do
+        local tile = Button(r, "", 16 + (i - 1) * 79, -166, 74, function(self)
+            if self.slot.menu then openTypes() return end
+            if self.slot.value then chooseType(self.slot.label, self.slot.value) else resetType() end
+            Refresh()
+        end, nil, 50)
+        tile.icon = ItemIcon(tile, 25, -5, 24)
+        tile.name = Centered(tile, 3, -34, 68, "GameFontHighlightSmall")
+        tile:HookScript("OnEnter", function(self)
+            GameTooltip:SetOwner(self, "ANCHOR_TOP")
+            GameTooltip:AddLine(self.slot.menu and "All types" or self.slot.label .. ": " .. self.slot.n .. (self.slot.n == 1 and " offer" or " offers"), 1, 1, 1)
+            GameTooltip:Show()
+        end)
+        tile:HookScript("OnLeave", function() GameTooltip:Hide() end)
+        b.kinds[i] = tile
+    end
     -- shown after clicking a crafter's pin on the map
-    b.who = Button(b, "", 16, -136, 264, function() whoFilter = nil Refresh() end)
+    b.who = Button(r, "", 16, -136, 264, function() whoFilter = nil Refresh() end)
     b.who:SetOn(true)
     resets[#resets + 1] = function() whoFilter = nil end
     b.reset = function() for _, reset in ipairs(resets) do reset() end end
-    b.sort = Button(b, "Cheapest first", 286, -136, 120, function(self)
+    b.sort = Button(r, "Cheapest first", 286, -136, 120, function(self)
         nearest = not nearest
+        self.mark = nearest and MARK.map or MARK.coins
         self:SetText(nearest and "My zone first" or "Cheapest first")
         Refresh()
-    end)
-    b.list = List(b, -166, 418, 66)
+    end, nil, nil, MARK.coins)
+    b.list = List(r, -166, 418, 66)
 
-    local e = CreateFrame("Frame", nil, b)
+    local e = CreateFrame("Frame", nil, r)
     b.empty = e
     e:SetPoint("TOPLEFT", 16, -230)
     e:SetSize(788, 160)
@@ -1380,8 +1674,12 @@ local function BuildBuyer(b)
     e.title:SetJustifyH("CENTER")
     e.line:SetJustifyH("CENTER")
     e.action = Button(e, "", 304, -62, 180, function(self)
-        if self:GetText() == "Clear filters" then
+        if self.does == "Clear filters" then
             b.reset()
+            Refresh()
+        elseif self.does == "Pick another profession" then
+            b.reset()
+            picking.buyer = true
             Refresh()
         else
             b.search:SetText("")
@@ -1389,38 +1687,65 @@ local function BuildBuyer(b)
         end
     end, nil, 30)
 
-    local d = Detail(b, -136, 448, -140)
+    local d = Detail(r, -136, 448, -140)
     b.detail = d
     d.turn = Text(d, 66, -50, "", nil, 284, COLOR.dim)
     for i, label in ipairs({ "I bring the mats", "Mats included" }) do
         local p = Panel(d, i == 1 and 14 or 186, -76, 164, 52)
         Paint(p, COLOR.field, COLOR.field)
-        Text(p, 10, -9, label, "GameFontHighlightSmall", 144, COLOR.dim)
+        Text(p, 10, -9, Mark(i == 1 and MARK.bag or MARK.crate, 12) .. label, "GameFontHighlightSmall", 144, COLOR.dim)
         d[i == 1 and "ownValue" or "inclValue"] = Text(p, 10, -26, "", "GameFontHighlightMedium", 150, COLOR.gold)
     end
     RightText(d, 14, -140, "GameFontHighlightSmall", 52, COLOR.dim):SetText("Have")
     d.main = Button(d, "", 14, -364, 336, function()
         if found[d.listing.key] then Whisper(d.listing) return end
         selected.crafter = tonumber(d.listing.key:match("#(%d+)$"))
+        picking.crafter, shopProf = false, nil
         Go("crafter")
     end, "main", 36)
-    Button(d, "Add mats to list", 14, -408, 114, function()
+    Button(d, "Add mats to list", 14, -408, 124, function()
         if not d.mats or #d.mats == 0 then print("CraftMarket: no materials known for this craft.") return end
         for _, m in ipairs(d.mats) do me.shop[m.item] = (me.shop[m.item] or 0) + m.qty end
         print("CraftMarket: added to your shopping list.")
         DrawShop()
-    end, nil, 26)
-    d.map = Button(d, "Show on map", 134, -408, 106, function() ShowOnMap(d.listing) end, nil, 26)
-    d.fav = Button(d, "", 246, -408, 104, function()
+    end, nil, 26, MARK.list)
+    d.map = Button(d, "Show on map", 143, -408, 108, function() ShowOnMap(d.listing) end, nil, 26, MARK.map)
+    d.fav = Button(d, "", 256, -408, 94, function()
         local who = d.listing.who
         CraftMarketDB.favs[who] = not CraftMarketDB.favs[who] or nil
         Refresh()
         UpdatePins()
-    end, nil, 26)
+    end, nil, 26, MARK.star)
 end
 
-local function BuildCrafter(c, sync)
-    local top = Panel(c, 16, -58, 788, 50)
+-- opening the profession lets us read its recipes; the game only allows this from a click
+local function OpenProfession(line)
+    if InCombatLockdown() then print("CraftMarket: you can open your profession after combat.") return end
+    if C_TradeSkillUI.OpenTradeSkill then pcall(C_TradeSkillUI.OpenTradeSkill, line) end
+end
+
+local function BuildCrafter(page, sync)
+    local c = page
+    c.picker = CreateFrame("Frame", nil, page)
+    c.picker:SetAllPoints()
+    Centered(c.picker, 16, -66, 788, "GameFontHighlightLarge", nil, "Select your profession")
+    c.pickLine = Centered(c.picker, 16, -92, 788, nil, COLOR.dim)
+    local line -- skill line of the picked profession
+    local function pick(prof, newLine)
+        shopProf, line, picking.crafter, selected.crafter = prof, newLine, false, nil
+        local read = not prof
+        for _, r in pairs(me.recipes) do read = read or r.prof == prof end
+        if not read then OpenProfession(newLine) end
+        Refresh()
+        c.fade:Play()
+    end
+    c.tiles = Tiles(c.picker, -124, pick)
+    c.all = Button(c.picker, "Show all my crafts", 310, -482, 200, function() pick(nil) end, nil, 30, MARK.prof)
+
+    local w = CreateFrame("Frame", nil, page)
+    w:SetAllPoints()
+    c.work = w
+    local top = Panel(w, 16, -58, 788, 50)
     c.status = Text(top, 14, -9, "", "GameFontHighlightMedium", 600)
     c.about = Text(top, 14, -29, "", nil, 600, COLOR.dim)
     c.steps = {}
@@ -1432,20 +1757,25 @@ local function BuildCrafter(c, sync)
     c.open = Button(top, "", 654, -12, 120, function()
         me.available = me.available == false
         Changed()
-    end, nil, 26)
+    end, nil, 26, MARK.open)
 
-    c.turn = Arrow(Button(c, "", 16, -116, 214, TurnMenu))
-    Arrow(Button(c, "Professions on map", 236, -116, 164, ProfMenu))
-    local spot = Button(c, "", 440, -116, 180, function()
+    c.turn = Arrow(Button(w, "", 16, -116, 214, TurnMenu, nil, nil, MARK.time))
+    Arrow(Button(w, "Professions on map", 236, -116, 164, ProfMenu, nil, nil, MARK.map))
+    local spot = Button(w, "", 440, -116, 180, function()
         me.shareSpot = me.shareSpot == false
         Changed()
+    end, nil, nil, MARK.map)
+    ScanButton(w, 626, -116, 178)
+    Text(w, 16, -156, "Your crafts", "GameFontHighlightMedium")
+    c.prof = Button(w, "", 118, -150, 140, function()
+        picking.crafter = true
+        Refresh()
+        c.fade:Play()
     end)
-    ScanButton(c, 626, -116, 178)
-    Text(c, 16, -156, "Your crafts", "GameFontHighlightMedium")
-    local all = Button(c, "", 276, -150, 130, function()
+    local all = Button(w, "", 264, -150, 142, function()
         CraftMarketDB.showAll = not CraftMarketDB.showAll
         Changed()
-    end)
+    end, nil, nil, MARK.list)
     sync[#sync + 1] = function()
         c.turn:SetText("Usually takes: " .. (TURN[me.turn or 0] or "not set"))
         spot:SetOn(me.shareSpot ~= false)
@@ -1453,12 +1783,13 @@ local function BuildCrafter(c, sync)
         all:SetOn(CraftMarketDB.showAll and true or false)
         all:SetText("All recipes: " .. (CraftMarketDB.showAll and "on" or "off"))
     end
-    c.list = List(c, -180, 404, 50)
-    c.empty = Text(c, 16, -196, "", nil, nil, COLOR.dim)
+    c.list = List(w, -180, 404, 50)
+    c.empty = Text(w, 16, -196, "", nil, nil, COLOR.dim)
+    c.openProf = Button(w, "", 16, -236, 200, function() OpenProfession(line) end, nil, 30)
 
-    local d = Detail(c, -150, 434, -172)
+    local d = Detail(w, -150, 434, -172)
     c.detail = d
-    Text(d, 14, -69, "Buyer brings the mats")
+    Text(d, 14, -69, Mark(MARK.bag) .. "Buyer brings the mats")
     d.own = MoneyInput(d, 198, -65, function(v) Fee().own = v end)
     local function Mode(label, x, mode)
         return Button(d, label, x, -96, 165, function() Fee().mode = mode Refresh() end)
@@ -1482,10 +1813,10 @@ local function BuildCrafter(c, sync)
 end
 
 local function BuildShopping(p)
-    Text(p, 16, -62, "Materials to get", "GameFontHighlightLarge")
+    Text(p, 16, -62, Mark(MARK.list, 18) .. "Materials to get", "GameFontHighlightLarge")
     Text(p, 16, -86, "Click a material to search for it at the auction house. It ticks off once you have enough.", nil, nil, COLOR.dim)
     ShopList(p, 16, -114, 764, 408)
-    Button(p, "Open small window", 16, -558, 160, OpenShop, nil, 26)
+    Button(p, "Open small window", 16, -558, 160, OpenShop, nil, 26, MARK.list)
     ScanButton(p, 182, -558, 160, 26)
     Button(p, "Clear list", 704, -558, 100, function() wipe(me.shop) DrawShop() end, nil, 26)
 end
@@ -1501,7 +1832,8 @@ function CreateWindow()
     tinsert(UISpecialFrames, "CraftMarketFrame")
     Icon(f, 14, -10, 26):SetTexture(LOGO)
     Text(f, 48, -16, "CraftMarket", "GameFontHighlightLarge")
-    for _, t in ipairs({ { "buyer", "Find a crafter", 180, 120 }, { "crafter", "My shop", 306, 84 }, { "shopping", "Shopping list", 396, 140 } }) do
+    for _, t in ipairs({ { "home", "Home", 170, 74, MARK.home }, { "buyer", "Find a crafter", 248, 126, MARK.find }, { "crafter", "My shop", 378, 92, MARK.shop },
+        { "shopping", "Shopping list", 474, 150, MARK.list } }) do
         local key = t[1]
         local page = CreateFrame("Frame", nil, f)
         page:SetAllPoints()
@@ -1511,13 +1843,14 @@ function CreateWindow()
         a:SetToAlpha(1)
         a:SetDuration(0.18)
         f[key] = page
-        f.tabs[key] = Button(f, t[2], t[3], -10, t[4], function() Go(key) end, "tab", 35)
+        f.tabs[key] = Button(f, t[2], t[3], -10, t[4], function() Go(key) end, "tab", 35, t[5])
     end
-    Arrow(Button(f, "Options", 694, -12, 80, OptionsMenu))
+    Arrow(Button(f, "Options", 676, -12, 98, OptionsMenu, nil, nil, MARK.options))
     local line = f:CreateTexture(nil, "ARTWORK")
     line:SetPoint("TOPLEFT", 1, -45)
     line:SetSize(818, 1)
     line:SetColorTexture(unpack(COLOR.line))
+    BuildHome(f.home, Go)
     BuildBuyer(f.buyer)
     BuildCrafter(f.crafter, f.sync)
     BuildShopping(f.shopping)
@@ -1537,6 +1870,7 @@ function OpenCrafter(who)
     b.search:SetText("")
     b.reset()
     whoFilter, b.list.picked = who, nil
+    picking.buyer = false
     Go("buyer")
 end
 
@@ -1751,7 +2085,7 @@ events:SetScript("OnEvent", function(_, event, prefix, msg, _, sender)
         for _, f in pairs(me.fees) do
             if f.own or f.incl or f.mats then saved = saved + 1 end
         end
-        print("CraftMarket 0.12.0 loaded. Saved fees found: " .. saved .. ". Type /cm to open it.")
+        print("CraftMarket 0.13.0 loaded. Saved fees found: " .. saved .. ". Type /cm to open it.")
         return
     end
     if not me then return end
