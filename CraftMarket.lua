@@ -1,8 +1,11 @@
--- CraftMarket 0.13.0: a crafting marketplace. Crafters set prices, buyers search and whisper.
+-- CraftMarket Forever 0.14.0: a crafting marketplace. Crafters set prices, buyers search and send requests.
 local ART = "Interface\\AddOns\\CraftMarket\\"
 local LOGO, GLOW = ART .. "Icon", ART .. "Glow"
 local window, me, filter, nearest = nil, nil, "", false
 local CreateWindow, UpdateMinimap, FindCrafters
+local NAME = "CraftMarket Forever"
+local function Say(text) print(NAME .. ": " .. text) end
+local req = {} -- everything about craft requests; filled in further down
 local view, selected, Refresh = "home", {}, nil
 
 local function Money(c)
@@ -67,13 +70,14 @@ local COLOR = {
 local MARK = { home = "INV_Misc_Rune_01", find = "INV_Misc_Spyglass_03", shop = "INV_Misc_Coin_02", list = "INV_Misc_Note_01", options = "INV_Misc_Gear_01",
     map = "INV_Misc_Map_01", prof = "INV_Misc_Book_09", kind = "INV_Sword_04", guild = "INV_Shirt_GuildTabard_01", coins = "INV_Misc_Coin_01",
     time = "INV_Misc_PocketWatch_01", open = "INV_Misc_Key_03", letter = "INV_Letter_15", bag = "INV_Misc_Bag_10", crate = "INV_Crate_01",
-    star = "Interface\\TargetingFrame\\UI-RaidTargetingIcon_1" }
+    star = "Interface\\TargetingFrame\\UI-RaidTargetingIcon_1", ask = "INV_Letter_01", bell = "INV_Misc_Bell_01",
+    yes = "Interface\\RaidFrame\\ReadyCheck-Ready", no = "Interface\\RaidFrame\\ReadyCheck-NotReady" }
 
 -- a small picture inside a line of text
 local function Mark(icon, size)
     size = size or 14
-    if icon == MARK.star then return "|T" .. icon .. ":" .. size .. "|t " end
     if not icon:find("\\") then icon = "Interface\\Icons\\" .. icon end
+    if not icon:find("Icons\\") then return "|T" .. icon .. ":" .. size .. "|t " end
     return "|T" .. icon .. ":" .. size .. ":" .. size .. ":0:0:64:64:5:59:5:59|t "
 end
 
@@ -289,6 +293,7 @@ end
 
 local PREFIX, CHANNEL = "CraftMkt", "CraftMarketNet"
 local found, queue, asked, token = {}, {}, {}, tostring(math.random(100000, 999999))
+req.urgent, req.news = {}, {} -- messages that go before search answers; pop-ups waiting their turn
 local spots, lastAsk = {}, nil -- map spots crafters shared; the last search we sent
 local profFilter, slotFilter, zoneFilter, maxPrice, whoFilter
 local withMats = false -- which price to compare: false = buyer brings mats, true = mats included
@@ -391,7 +396,7 @@ end
 
 local pins, ahOpen, scanner = {}, false, nil
 
-local mapProf, mapFavs, favOnly, mapButton = nil, false, false, nil
+local mapFavs, favOnly, mapButton = false, false, nil
 
 -- where a spot on one map lands on the map being viewed (zone, continent or world)
 local function Project(from, x, y, to)
@@ -433,12 +438,15 @@ local function Crafters()
     return people
 end
 
-local function ProfIcon(prof)
+local function LineOf(prof)
     for line, p in pairs(PROF_ICONS) do
         local ok, info = pcall(C_TradeSkillUI.GetProfessionInfoBySkillLineID, line)
-        if prof == p[1] or (ok and info and info.professionName == prof) then return "Interface\\Icons\\" .. p[2] end
+        if prof == p[1] or (ok and info and info.professionName == prof) then return line end
     end
-    return LOGO
+end
+local function ProfIcon(prof)
+    local line = LineOf(prof)
+    return line and "Interface\\Icons\\" .. PROF_ICONS[line][2] or LOGO
 end
 
 local PROF_ORDER = { 164, 333, 171, 197, 165, 202, 185 }
@@ -481,20 +489,56 @@ local function Tiles(parent, y, onPick)
     return tiles
 end
 
-local UpdatePins, OpenCrafter
-local function MapMenu()
-    MenuUtil.CreateContextMenu(mapButton, function(_, root)
-        root:CreateButton("All professions", function() mapProf = nil UpdatePins() end)
-        local seen = {}
-        for _, c in pairs(Crafters()) do
-            for prof in pairs(c.profs) do seen[prof] = true end
+local UpdatePins, OpenCrafter, Changed
+
+-- which kinds of crafters you want to see on the world map; saved for all your characters
+local function MapShows(line) return not CraftMarketDB.mapHide[line] end
+local function ToggleMap(line)
+    CraftMarketDB.mapHide[line] = MapShows(line) or nil
+    Changed()
+end
+
+local function MapMenu(owner)
+    MenuUtil.CreateContextMenu(owner, function(_, root)
+        for _, line in ipairs(PROF_ORDER) do
+            root:CreateCheckbox(Mark(ProfIcon(ProfName(line)), 16) .. ProfName(line), function() return MapShows(line) end, function() ToggleMap(line) end)
         end
-        for prof in pairs(seen) do
-            root:CreateButton(prof, function() mapProf = prof UpdatePins() end)
-        end
-        root:CreateButton(mapFavs and "Show everyone" or "Favourites only", function() mapFavs = not mapFavs UpdatePins() end)
+        root:CreateButton("Show all professions", function() wipe(CraftMarketDB.mapHide) Changed() end)
+        root:CreateButton("Hide all professions", function()
+            for _, line in ipairs(PROF_ORDER) do CraftMarketDB.mapHide[line] = true end
+            Changed()
+        end)
+        root:CreateCheckbox("Favourites only", function() return mapFavs end, function() mapFavs = not mapFavs UpdatePins() end)
         root:CreateButton("Find crafters again", function() FindCrafters() end)
     end)
+end
+
+-- the row of profession icons at the bottom of the map: click one to hide or show those crafters
+local function MapIcons(parent)
+    local icons = {}
+    for i, line in ipairs(PROF_ORDER) do
+        local b = CreateFrame("Button", nil, parent)
+        b:SetPoint("LEFT", parent, "RIGHT", 6 + (i - 1) * 28, 0)
+        b:SetSize(24, 24)
+        b.line = line
+        b.icon = ItemIcon(b, 0, 0, 24)
+        function b:Look()
+            local on = MapShows(line)
+            self.icon:Look(ProfIcon(ProfName(line)))
+            self.icon:SetDesaturated(not on)
+            self:SetAlpha(on and 1 or 0.5)
+        end
+        b:SetScript("OnClick", function() ToggleMap(line) end)
+        b:SetScript("OnEnter", function(self)
+            GameTooltip:SetOwner(self, "ANCHOR_TOP")
+            GameTooltip:AddLine(ProfName(line))
+            GameTooltip:AddLine(MapShows(line) and "Click to hide these crafters" or "Click to show these crafters", 1, 1, 1)
+            GameTooltip:Show()
+        end)
+        b:SetScript("OnLeave", function() GameTooltip:Hide() end)
+        icons[i] = b
+    end
+    return icons
 end
 
 -- crafters sit above the map's own shading but under all of its icons, so flight points and quests stay on top;
@@ -570,23 +614,33 @@ function UpdatePins()
     if not CraftMarketDB or not WorldMapFrame or not WorldMapFrame:IsShown() then return end
     local enabled = CraftMarketDB.mapPins ~= false
     if not mapButton then
-        mapButton = Arrow(Button(WorldMapFrame.ScrollContainer, "", 0, 0, 220, MapMenu))
+        mapButton = Arrow(Button(WorldMapFrame.ScrollContainer, "", 0, 0, 170, MapMenu))
         mapButton:ClearAllPoints()
         mapButton:SetPoint("BOTTOMLEFT", 8, 8)
         mapButton:SetFrameLevel(3000)
+        mapButton.icons = MapIcons(mapButton)
         -- pins sit on the map, so without this they would grow when you zoom in
         CreateFrame("Frame", nil, WorldMapFrame):SetScript("OnUpdate", function()
             if WorldMapFrame:GetCanvas():GetScale() ~= pinScale then UpdatePins() end
         end)
     end
     mapButton:SetShown(enabled)
-    mapButton:SetText((mapFavs and "Favourite " or "Crafters: ") .. (mapProf or "all professions"))
+    local kinds = 0
+    for _, b in ipairs(mapButton.icons) do
+        b:Look()
+        if MapShows(b.line) then kinds = kinds + 1 end
+    end
+    mapButton:SetText((mapFavs and "Favourites: " or "Crafters: ") .. (kinds == #PROF_ORDER and "all" or kinds .. " of " .. #PROF_ORDER))
     local canvas, map = WorldMapFrame:GetCanvas(), WorldMapFrame:GetMapID()
     pinScale = canvas:GetScale()
     if pinScale <= 0 then return end
     local w, h, list, groups = canvas:GetWidth() * pinScale, canvas:GetHeight() * pinScale, {}, {}
     for who, c in pairs(enabled and Crafters() or {}) do
-        if (not mapProf or c.profs[mapProf]) and (not mapFavs or CraftMarketDB.favs[who]) then
+        for prof in pairs(c.profs) do
+            local line = LineOf(prof)
+            if line and not MapShows(line) then c.profs[prof] = nil end
+        end
+        if next(c.profs) and (not mapFavs or CraftMarketDB.favs[who]) then
             local x, y = Project(c.map, c.x, c.y, map)
             if x then c.px, c.py, c.fav = x * w, y * h, CraftMarketDB.favs[who] and true or false list[#list + 1] = c end
         end
@@ -621,11 +675,9 @@ function UpdatePins()
         local p = pins[i] or CreatePin(canvas)
         pins[i] = p
         -- the badge shows the profession with the most priced crafts
-        local best = mapProf
-        if not best then
-            for prof, n in pairs(g.profs) do
-                if not best or n > g.profs[best] or (n == g.profs[best] and prof < best) then best = prof end
-            end
+        local best
+        for prof, n in pairs(g.profs) do
+            if not best or n > g.profs[best] or (n == g.profs[best] and prof < best) then best = prof end
         end
         p.lines, p.people = g.lines, g.people
         p.icon:SetTexture(ProfIcon(best))
@@ -676,7 +728,7 @@ local function EndScan(note, message)
     scanner:Cancel()
     scanner = nil
     scan.note = note
-    print("CraftMarket: " .. message)
+    Say("" .. message)
     DrawScan()
     Refresh()
     C_Timer.After(5, function() scan.note = nil DrawScan() end)
@@ -684,9 +736,9 @@ end
 
 local function ScanAH()
     if scanner then EndScan("Scan stopped", "scan stopped. The prices found so far are saved.") return end
-    if not ahOpen then print("CraftMarket: open the auction house first.") return end
+    if not ahOpen then Say("open the auction house first.") return end
     scan.count, scan.note = 0, nil
-    print("CraftMarket: scanning. Keep the auction house open.")
+    Say("scanning. Keep the auction house open.")
     local waited = 0
     scanner = C_Timer.NewTicker(1, function()
         waited = waited + 1
@@ -737,7 +789,7 @@ function FindCrafters(text)
     picking.buyer = false
     local since = lastAsk and GetTime() - lastAsk.time or 99
     if since < 2 or (since < 15 and lastAsk.text == text) then
-        print("CraftMarket: already asking, give it a few seconds.")
+        Say("already asking, give it a few seconds.")
         Refresh()
         return
     end
@@ -750,7 +802,7 @@ function FindCrafters(text)
     local id = GetChannelName(CHANNEL)
     if id and id > 0 then Send(msg, "CHANNEL", id) end
     if IsInGuild() then Send(msg, "GUILD") end
-    print(text == "" and "CraftMarket: asking for available crafters..." or "CraftMarket: asking who can craft \"" .. text .. "\"...")
+    Say(text == "" and "asking for available crafters..." or "asking who can craft \"" .. text .. "\"...")
     Refresh()
     -- redraw once the wait is over, so an empty list can say nobody answered
     C_Timer.After(15.5, function() if not GetCurrentKeyBoardFocus() then Refresh() end end)
@@ -776,7 +828,7 @@ local function Answer(to, from, text)
             local show = OnMap(r.prof)
             queue[#queue + 1] = { to, table.concat({ "L", id, r.name, r.prof, zone, r.item or 0, r.icon or 0,
                 f.own or -1, f.incl or -1, f.mode == "item" and 1 or 0, me.markup or 0, GetGuildInfo("player") or "",
-                show and map or 0, show and x or 0, show and y or 0, turn }, "~") }
+                show and map or 0, show and x or 0, show and y or 0, turn, 1 }, "~") } -- the last 1: this crafter can receive requests
             local mats = {}
             for _, m in ipairs(r.mats or {}) do
                 mats[#mats + 1] = m.item .. ":" .. m.qty .. ":" .. (f.mats and f.mats[m.item] or -1)
@@ -812,6 +864,7 @@ local function Receive(msg, sender)
         end
         return
     end
+    if req.Receive(part, sender) then return end
     local key = sender .. "#" .. (part[2] or "")
     local function money(v) v = tonumber(v) return v and v >= 0 and v or nil end
     if part[1] == "L" and #part >= 11 then
@@ -819,7 +872,7 @@ local function Receive(msg, sender)
         -- players on 0.11.0 can still send the wrong profession
         local prof = ProfOf(tonumber(part[2]) or 0, part[4])
         if not prof then return end
-        found[key] = { who = sender, guild = part[12], map = tonumber(part[13]), x = tonumber(part[14]), y = tonumber(part[15]), zone = part[5], markup = tonumber(part[11]) or 0, turn = tonumber(part[16]),
+        found[key] = { who = sender, guild = part[12], map = tonumber(part[13]), x = tonumber(part[14]), y = tonumber(part[15]), zone = part[5], markup = tonumber(part[11]) or 0, turn = tonumber(part[16]), asks = part[17] == "1",
             r = { name = part[3], prof = prof, item = item ~= 0 and item or nil, icon = tonumber(part[7]), mats = {} },
             f = { own = money(part[8]), incl = money(part[9]), mode = part[10] == "1" and "item" or nil, mats = {} } }
     elseif part[1] == "M" and found[key] then
@@ -1113,7 +1166,7 @@ local function DrawCrafter()
     Fill(c.list, cards, "crafter")
     c.empty:SetShown(#cards == 0)
     c.empty:SetText(read and "None of your recipes are on the short list.\nClick 'All recipes: off' above to see everything you can make."
-        or "Open your " .. (shopProf or "profession") .. " window once.\nCraftMarket reads your recipes for you.")
+        or "Open your " .. (shopProf or "profession") .. " window once.\nCraftMarket Forever reads your recipes for you.")
     c.openProf:SetShown(#cards == 0 and not read and shopProf ~= nil)
     if shopProf then
         c.openProf.mark = ProfIcon(shopProf)
@@ -1272,8 +1325,13 @@ local function DrawBuyer()
     d.inclValue:SetText(Short((WithMats(r, f, chosen.markup))))
     DrawMats(d, r, f, false, f.mode == "item")
     d.total:SetText(WithMats(r, f, chosen.markup) and TotalLine(r, f, chosen.markup) or "")
-    d.main.mark = mine and MARK.shop or MARK.letter
-    d.main:SetText(mine and "Edit in My shop" or "Whisper " .. Name(chosen.who))
+    -- crafters on an older version can't receive requests, so there you whisper as before
+    local pending = not mine and req.Pending(chosen.who, d.spell)
+    local asks = not mine and (chosen.asks or pending)
+    d.main.mark = mine and MARK.shop or asks and MARK.ask or MARK.letter
+    d.main:SetText(mine and "Edit in My shop" or pending and "See your request" or asks and "Request this craft" or "Whisper " .. Name(chosen.who))
+    d.main:SetWidth(asks and 220 or 336)
+    d.whisper:SetShown(asks and true or false)
     d.fav:SetShown(not mine)
     d.fav:SetOn(CraftMarketDB.favs[chosen.who] and true or false)
     d.fav:SetText(CraftMarketDB.favs[chosen.who] and "Favourited" or "Favourite")
@@ -1289,6 +1347,7 @@ local function DrawHome()
     h.buy.status:SetText(offers > 0 and offers .. (offers == 1 and " offer" or " offers") .. " found so far" or "Find a crafter")
     local n = PricedCount()
     h.sell.status:SetText(n == 0 and "Set up my shop" or (me.available ~= false and "Shop open, " or "Shop closed, ") .. n .. (n == 1 and " craft priced" or " crafts priced"))
+    h.ask.line:SetText(req.Summary())
     h.list.line:SetText(items == 0 and "Keeps track of the materials you still need." or items .. (items == 1 and " material" or " materials") .. " on your list")
 end
 
@@ -1299,13 +1358,15 @@ function Refresh()
         tab:SetOn(view == key)
     end
     for _, sync in ipairs(window.sync) do sync() end
-    if view == "crafter" then DrawCrafter() elseif view == "buyer" then DrawBuyer() elseif view == "home" then DrawHome() end
+    if view == "crafter" then DrawCrafter() elseif view == "buyer" then DrawBuyer() elseif view == "home" then DrawHome() elseif view == "requests" then req.Draw() end
+    local waiting = req.Attention()
+    window.tabs.requests:SetText(waiting > 0 and "Requests (" .. waiting .. ")" or "Requests")
     DrawShop()
 end
 
 -- a setting changed: update the map, the window and the options page
 local options
-local function Changed()
+function Changed()
     UpdatePins()
     Refresh()
     if options then options.sync() end
@@ -1354,10 +1415,10 @@ local function UpdateTotal()
 end
 
 local function SearchAH(item)
-    if not ahOpen then print("CraftMarket: open the auction house, then click the item again.") return end
-    if scanner then print("CraftMarket: wait for the scan to finish.") return end
+    if not ahOpen then Say("open the auction house, then click the item again.") return end
+    if scanner then Say("wait for the scan to finish.") return end
     local name = C_Item.GetItemInfo(item)
-    if not name then C_Item.RequestLoadItemDataByID(item) print("CraftMarket: still loading, click again.") return end
+    if not name then C_Item.RequestLoadItemDataByID(item) Say("still loading, click again.") return end
     C_AuctionHouse.SendBrowseQuery({ searchString = name, sorts = {}, filters = {}, itemClassFilters = {} })
 end
 
@@ -1474,7 +1535,7 @@ end
 
 local function OpenOptions()
     if not options then return end
-    if InCombatLockdown() then print("CraftMarket: you can open the options after combat.") return end
+    if InCombatLockdown() then Say("you can open the options after combat.") return end
     Settings.OpenToCategory(options.category:GetID())
 end
 
@@ -1487,26 +1548,523 @@ local function OptionsMenu(owner)
                 Changed()
             end)
         end
+        root:CreateButton(Mark(MARK.bell, 16) .. "Notifications...", function() req.Menu(owner) end)
+        root:CreateButton(Mark(MARK.map, 16) .. "Crafters on the map...", function() MapMenu(owner) end)
         root:CreateButton("All options...", OpenOptions)
     end)
 end
 
 -- opens chat with a message ready to send; you still press Enter yourself
+local function WhisperTo(who, message)
+    local text = "/w " .. who .. " " .. message
+    if ChatFrameUtil and ChatFrameUtil.OpenChat then ChatFrameUtil.OpenChat(text) else ChatFrame_OpenChat(text) end
+end
 local function Whisper(l)
     local bring = l.f.own and not (withMats and WithMats(l.r, l.f, l.markup))
-    local text = "/w " .. l.who .. " Hi! Can you craft " .. l.r.name .. " for me? " .. (bring and "I'll bring the mats." or "With mats included, please.")
-    if ChatFrameUtil and ChatFrameUtil.OpenChat then ChatFrameUtil.OpenChat(text) else ChatFrame_OpenChat(text) end
+    WhisperTo(l.who, "Hi! Can you craft " .. l.r.name .. " for me? " .. (bring and "I'll bring the mats." or "With mats included, please."))
+end
+
+-- REQUESTS
+-- A request is saved on both sides (me.requests, dir "in" or "out"). Messages between the two addons:
+--   R id recipe mats price   buyer asks. Sending it again is safe: the crafter just repeats the state
+--   A id state               crafter answers: waiting (received), accepted, declined, closed, busy, done, dropped, expired
+--   C id                     buyer cancels
+--   S id                     buyer asks for the state again
+-- The game can drop messages and players log out, so nothing here trusts a message to arrive.
+local WAIT = 600 -- seconds a crafter has to answer
+local ANSWERS = { waiting = true, accepted = true, declined = true, closed = true, busy = true, done = true, dropped = true, expired = true }
+local urgent = req.urgent -- sent before search answers
+
+function req.Post(who, ...) urgent[#urgent + 1] = { who, table.concat({ ... }, "~") } end
+
+local function Open(r) return r.state == "waiting" or r.state == "accepted" end
+
+function req.Find(dir, who, id)
+    for _, r in ipairs(me.requests) do
+        if r.dir == dir and r.who == who and r.id == id then return r end
+    end
+end
+
+function req.Pending(who, spell)
+    for _, r in ipairs(me.requests) do
+        if r.dir == "out" and r.who == who and r.spell == spell and Open(r) then return r end
+    end
+end
+
+-- how many requests need a look: ones waiting for your answer, and news you haven't seen
+function req.Attention(dir)
+    local n = 0
+    for _, r in ipairs(me.requests) do
+        if (not dir or r.dir == dir) and (r.unseen or (r.dir == "in" and r.state == "waiting")) then n = n + 1 end
+    end
+    return n
+end
+
+function req.Summary()
+    local waiting, out = req.Attention("in"), 0
+    for _, r in ipairs(me.requests) do
+        if r.dir == "out" and Open(r) then out = out + 1 end
+    end
+    if waiting > 0 then return waiting .. (waiting == 1 and " request needs" or " requests need") .. " your attention" end
+    if out > 0 then return out .. (out == 1 and " request" or " requests") .. " on the way" end
+    return "Follow what you asked for and answer buyers."
+end
+
+function req.Update()
+    UpdateMinimap()
+    if not GetCurrentKeyBoardFocus() then Refresh() end
+end
+
+function req.Set(r, state, tell)
+    r.state, r.changed, r.unseen = state, time(), tell or nil
+    if req.toast and req.toast.r == r then req.toast:Hide() end -- an old pop-up must not offer an answer any more
+    if tell then req.Notify(r) end
+    req.Update()
+end
+
+-- the buyer's side
+function req.New(l, mats)
+    local spell, open = tonumber(l.key:match("#(%d+)$")), 0
+    if req.Pending(l.who, spell) then Say("you already asked " .. Name(l.who) .. " for this.") return end
+    for _, r in ipairs(me.requests) do
+        if r.dir == "out" and Open(r) then open = open + 1 end
+    end
+    if open >= 10 then Say("you have 10 open requests. Cancel one first.") return end
+    req.made = (req.made or 0) + 1
+    local r = { dir = "out", id = token .. "-" .. time() % 1000000 .. "-" .. req.made, who = l.who, zone = l.zone, spell = spell, name = l.r.name,
+        item = l.r.item, icon = l.r.icon, mats = mats or false, price = mats and WithMats(l.r, l.f, l.markup) or not mats and l.f.own or 0, state = "waiting", at = time() }
+    table.insert(me.requests, 1, r)
+    req.Ask(r)
+    Say("asked " .. Name(l.who) .. " to craft " .. l.r.name .. ".")
+    req.Update()
+    return r
+end
+
+function req.Ask(r) req.Post(r.who, "R", r.id, r.spell, r.mats and 1 or 0, r.price or 0) end
+
+function req.Cancel(r)
+    if not Open(r) then return end
+    req.Post(r.who, "C", r.id)
+    req.Set(r, "cancelled")
+end
+
+-- the crafter's side
+function req.Answer(r, state)
+    if not r.id then return end -- the example from 'Try it'
+    if r.state ~= (((state == "accepted" or state == "declined") and "waiting") or "accepted") then return end
+    req.Post(r.who, "A", r.id, state)
+    req.Set(r, state)
+end
+
+local function Asked(id, part, sender)
+    local spell, mats = tonumber(part[3]) or 0, part[4] == "1"
+    local recipe, f = me.recipes[spell], me.fees[spell]
+    local price = recipe and f and Priced(spell) and (mats and WithMats(recipe, f, me.markup or 0) or not mats and f.own)
+    if me.available == false or not price then req.Post(sender, "A", id, "closed") return end
+    local theirs, all = 0, 0
+    for _, r in ipairs(me.requests) do
+        if r.dir == "in" and r.state == "waiting" then
+            all = all + 1
+            if r.who == sender then theirs = theirs + 1 end
+        end
+    end
+    -- nobody can flood your list or your screen
+    if theirs >= 5 or all >= 30 then req.Post(sender, "A", id, "busy") return end
+    local saw = tonumber((part[5] or ""):match("^%d+$"))
+    local r = { dir = "in", id = id, who = sender, spell = spell, name = recipe.name, item = recipe.item, icon = recipe.icon, mats = mats, price = price,
+        saw = saw and saw < 1e10 and saw ~= price and saw or nil, at = time() }
+    table.insert(me.requests, 1, r)
+    req.Post(sender, "A", id, "waiting")
+    req.Set(r, "waiting", true)
+end
+
+function req.Receive(part, sender)
+    local kind, id, state = part[1], part[2] or "", part[3]
+    if kind ~= "R" and kind ~= "A" and kind ~= "C" and kind ~= "S" then return false end
+    if id == "" or #id > 40 then return true end
+    if kind == "A" then
+        local r = req.Find("out", sender, id)
+        if not ANSWERS[state or ""] then return true end
+        if not r or r.state == "cancelled" then
+            -- our cancel never arrived, so say it again
+            if state == "waiting" or state == "accepted" then req.Post(sender, "C", id) end
+            return true
+        end
+        r.acked = true
+        if state == "waiting" then req.Update() return true end
+        local late = r.state == "waiting" or r.state == "expired" -- an answer can arrive just after we gave up
+        if state ~= r.state and (late or (r.state == "accepted" and (state == "done" or state == "dropped"))) then req.Set(r, state, true) end
+        return true
+    end
+    local r = req.Find("in", sender, id)
+    if kind == "C" then
+        if r and Open(r) then req.Set(r, "cancelled", true) end
+    elseif r then
+        req.Post(sender, "A", id, r.state == "cancelled" and "dropped" or r.state)
+    elseif kind == "R" then
+        Asked(id, part, sender)
+    end
+    return true
+end
+
+-- every few seconds: repeat what may have been lost, and let old requests run out
+function req.Tend()
+    local now, changed = time(), false
+    for i = #me.requests, 1, -1 do
+        local r = me.requests[i]
+        local age = now - r.at
+        if r.state == "waiting" and r.dir == "in" then
+            if age >= WAIT then req.Set(r, "expired") end
+        elseif r.state == "waiting" then
+            if not r.acked and not r.again and age >= 15 and age < WAIT then r.again = true req.Ask(r) end
+            if age >= WAIT and not r.checked then r.checked = true req.Post(r.who, "S", r.id) end
+            if age >= WAIT + 10 then req.Set(r, "expired", true) end
+        elseif not Open(r) and now - (r.changed or r.at) > 7 * 86400 then
+            table.remove(me.requests, i)
+        end
+        changed = changed or r.state == "waiting"
+    end
+    if changed and view == "requests" and not GetCurrentKeyBoardFocus() then Refresh() end
+end
+
+-- after logging in: find out what happened while you were away
+function req.Resume()
+    for _, r in ipairs(me.requests) do
+        if r.dir == "out" then
+            r.again, r.checked = nil, nil
+            if r.state == "waiting" then r.acked = nil end
+            if r.state == "accepted" and time() - r.at < 86400 then req.Post(r.who, "S", r.id) end
+        end
+    end
+    req.Tend()
+    UpdateMinimap()
+end
+
+-- NOTIFICATIONS: each way can be switched on or off
+req.WAYS = { { "chat", "Message in the chat box", MARK.letter }, { "popup", "Pop-up on the screen", MARK.ask }, { "sound", "Sound", MARK.bell }, { "minimap", "Icon at the minimap", MARK.map } }
+function req.On(way) return CraftMarketDB.notify[way] ~= false end
+function req.Flip(way)
+    CraftMarketDB.notify[way] = not req.On(way)
+    UpdateMinimap()
+    Changed()
+end
+
+-- title and line for each piece of news, and its sound
+local function News(r)
+    local who, what = Name(r.who), r.name
+    if r.dir == "in" then
+        if r.state == "waiting" then return "New craft request", who .. " would like " .. what, "IG_PLAYER_INVITE" end
+        return "Request cancelled", who .. " no longer needs " .. what, "IG_PLAYER_INVITE_DECLINE"
+    end
+    if r.state == "accepted" then return "Request accepted", who .. " will craft " .. what, "IG_QUEST_LIST_COMPLETE" end
+    if r.state == "done" then return "Your craft is ready", who .. " finished " .. what, "IG_QUEST_LIST_COMPLETE" end
+    local no = "IG_PLAYER_INVITE_DECLINE"
+    if r.state == "declined" then return "Request declined", who .. " can't craft " .. what .. " now", no end
+    if r.state == "busy" then return "Request declined", who .. " has too many requests right now", no end
+    if r.state == "closed" then return "Request declined", who .. " doesn't offer " .. what .. " right now", no end
+    if r.state == "dropped" then return "Request cancelled", who .. " can't finish " .. what, no end
+    return "Request timed out", "No answer from " .. who .. " about " .. what, no
+end
+
+function req.Notify(r)
+    local title, line, sound = News(r)
+    if req.On("chat") then Say(title .. ". " .. line .. "." .. (r.dir == "in" and r.state == "waiting" and " Type /cm requests to answer." or "")) end
+    if req.On("sound") and SOUNDKIT then
+        local id = SOUNDKIT[sound] or SOUNDKIT.TELL_MESSAGE
+        if id then PlaySound(id, "Master") end
+    end
+    if req.On("popup") then
+        req.news[#req.news + 1] = { r = r, state = r.state }
+        req.Pop()
+    end
+end
+
+local toast
+local function Terms(r)
+    if r.dir == "in" then return Mark(r.mats and MARK.crate or MARK.bag, 12) .. (r.mats and "You supply the mats" or "Buyer brings the mats") end
+    return Mark(r.mats and MARK.crate or MARK.bag, 12) .. (r.mats and "Mats included" or "You bring the mats")
+end
+
+-- pop-ups come one at a time and wait until you're out of combat
+function req.Pop()
+    if toast and toast:IsShown() then return end
+    if InCombatLockdown() then return end
+    local n = table.remove(req.news, 1)
+    while n and n.r.state ~= n.state do n = table.remove(req.news, 1) end
+    if not n then return end
+    if not toast then
+        toast = Panel(UIParent, 0, 0, 380, 122)
+        req.toast = toast
+        toast:ClearAllPoints()
+        toast:SetPoint("TOP", 0, -140)
+        toast:SetFrameStrata("DIALOG")
+        Movable(toast, "toastPos")
+        toast.icon = ItemIcon(toast, 14, -16, 42)
+        toast.title = Text(toast, 70, -14, "", "GameFontHighlightMedium", 260, COLOR.gold)
+        toast.line = Text(toast, 70, -35, "", nil, 296)
+        toast.terms = Text(toast, 70, -53, "", nil, 296, COLOR.dim)
+        toast.yes = Button(toast, "Accept", 14, -82, 112, function() req.Answer(toast.r, "accepted") toast:Hide() end, "main", 28, MARK.yes)
+        toast.no = Button(toast, "Decline", 132, -82, 100, function() req.Answer(toast.r, "declined") toast:Hide() end, nil, 28, MARK.no)
+        toast.see = Button(toast, "See requests", 238, -82, 128, function() local dir = toast.r.dir toast:Hide() req.Show(dir) end, nil, 28, MARK.ask)
+        toast:SetScript("OnHide", function() C_Timer.After(0.3, req.Pop) end)
+    end
+    toast.r = n.r
+    local title, line = News(n.r)
+    local _, icon, quality = ItemLook(n.r.item, n.r.name, n.r.icon)
+    toast.icon:Look(icon, quality)
+    toast.title:SetText(title)
+    toast.line:SetText(line)
+    toast.terms:SetText(Terms(n.r) .. ", " .. Short(n.r.price))
+    local answer = n.r.dir == "in" and n.r.state == "waiting"
+    toast.yes:SetShown(answer)
+    toast.no:SetShown(answer)
+    toast:Show()
+    toast.news = n
+    C_Timer.After(answer and 45 or 15, function() if toast.news == n then toast:Hide() end end)
+end
+
+function req.Test()
+    req.Notify({ dir = "in", who = "Example", name = "Lionheart Helm", item = 12640, icon = 134400, mats = false, price = 400000, state = "waiting" })
+end
+
+function req.Menu(owner)
+    MenuUtil.CreateContextMenu(owner, function(_, root)
+        for _, w in ipairs(req.WAYS) do
+            root:CreateCheckbox(Mark(w[3], 16) .. w[2], function() return req.On(w[1]) end, function() req.Flip(w[1]) end)
+        end
+        root:CreateButton("Try it", req.Test)
+    end)
+end
+
+-- THE REQUESTS PAGE
+function req.Show(dir)
+    window = window or CreateWindow()
+    window:Show()
+    req.side = dir or req.side
+    Go("requests")
+end
+
+local GOOD, BAD = "|cff8fd18b", "|cfff09a8c"
+local function Status(r)
+    local who, minutes = Name(r.who), math.ceil((WAIT - (time() - r.at)) / 60)
+    local left = minutes > 1 and minutes .. " min left" or "less than a minute left"
+    if r.dir == "in" then
+        if r.state == "waiting" then return "|cfff3c95bWaiting for your answer, " .. left .. "|r" end
+        if r.state == "accepted" then return GOOD .. "You accepted. Mark it as ready when it's made.|r" end
+        if r.state == "done" then return GOOD .. "Finished|r" end
+        return BAD .. (({ declined = "You declined", dropped = "You cancelled", cancelled = "The buyer cancelled" })[r.state] or "Ran out before you answered") .. "|r"
+    end
+    if r.state == "waiting" then
+        if r.acked then return "|cfff3c95bWaiting for " .. who .. ", " .. left .. "|r" end
+        return time() - r.at < 40 and "Sending..." or BAD .. "Not received yet. " .. who .. " may be offline.|r"
+    end
+    if r.state == "accepted" then return GOOD .. "Accepted. " .. who .. " is making it.|r" end
+    if r.state == "done" then return GOOD .. "Ready. Go and collect it.|r" end
+    return BAD .. (({ declined = "Declined", busy = "Declined: too many requests right now", closed = "Declined: not on offer right now", dropped = who .. " cancelled",
+        cancelled = "You cancelled" })[r.state] or "Timed out, no answer") .. "|r"
+end
+
+local function Remove(r)
+    for i, o in ipairs(me.requests) do
+        if o == r then table.remove(me.requests, i) break end
+    end
+    req.Update()
+end
+
+local function Row(p, i)
+    local row = Panel(p.content, 0, -(i - 1) * 72, 764, 66)
+    row.icon = ItemIcon(row, 12, -13, 40)
+    row.title = Text(row, 66, -9, "", nil, 250)
+    row.who = Text(row, 66, -27, "", nil, 250, COLOR.dim)
+    row.status = Text(row, 66, -45, "", nil, 420)
+    row.price = Text(row, 330, -8, "", "GameFontHighlightMedium", 160, COLOR.gold)
+    row.terms = Text(row, 330, -27, "", nil, 160, COLOR.dim)
+    row.main = Button(row, "", 500, -19, 88, function() req.Answer(row.r, row.r.state == "waiting" and "accepted" or "done") end, "main", 28, MARK.yes)
+    row.no = Button(row, "", 594, -19, 80, function()
+        local r = row.r
+        if not Open(r) then Remove(r)
+        elseif r.dir == "out" then req.Cancel(r)
+        else req.Answer(r, r.state == "waiting" and "declined" or "dropped") end
+    end, nil, 28, MARK.no)
+    row.talk = Button(row, "Whisper", 680, -19, 78, function()
+        local r = row.r
+        WhisperTo(r.who, r.dir == "in" and "Hi! About your request for " .. r.name .. ": " or r.state == "accepted" and "Hi! Thanks for accepting " .. r.name .. ". Where can I find you?"
+            or r.state == "done" and "Hi! I'm coming to collect " .. r.name .. ". Where are you?" or "Hi! I asked you for " .. r.name .. ". ")
+    end, nil, 28)
+    row.hover = CreateFrame("Frame", nil, row)
+    row.hover:SetPoint("TOPLEFT", 10, -10)
+    row.hover:SetSize(300, 46)
+    row.hover:EnableMouse(true)
+    row.hover:SetScript("OnEnter", function(self) Tip(self, row.r.item, row.r.spell) end)
+    row.hover:SetScript("OnLeave", function() GameTooltip:Hide() end)
+    p.rows[i] = row
+    return row
+end
+
+function req.Draw()
+    local p, list = window.requests, {}
+    if not req.side then
+        local out = false
+        for _, r in ipairs(me.requests) do out = out or r.dir == "out" end
+        req.side = (req.Attention("in") > 0 or (not out and PricedCount() > 0)) and "in" or "out"
+    end
+    for _, r in ipairs(me.requests) do
+        if r.dir == req.side then
+            list[#list + 1] = r
+            r.unseen = nil
+        end
+    end
+    local rank = { waiting = 1, accepted = 1 }
+    if req.side == "in" then rank.accepted = 2 end
+    table.sort(list, function(a, b)
+        local x, y = rank[a.state] or 3, rank[b.state] or 3
+        if x ~= y then return x < y end
+        if a.at ~= b.at then return a.at > b.at end
+        return a.id < b.id
+    end)
+    for _, dir in ipairs({ "in", "out" }) do
+        local n, label = req.Attention(dir), dir == "in" and "From buyers" or "My requests"
+        p[dir]:SetOn(req.side == dir)
+        p[dir]:SetText(n > 0 and label .. " (" .. n .. ")" or label)
+    end
+    local finished = false
+    for i, r in ipairs(list) do
+        local row = p.rows[i] or Row(p, i)
+        local title, icon, quality = ItemLook(r.item, r.name, r.icon)
+        row.r = r
+        row.icon:Look(icon, quality)
+        row.title:SetText(title)
+        row.who:SetText(Name(r.who) .. (r.zone and " - " .. r.zone or ""))
+        row.status:SetText(Status(r))
+        row.price:SetText(Short(r.price))
+        row.terms:SetText(r.saw and Open(r) and BAD .. "They saw " .. Short(r.saw) .. "|r" or Terms(r))
+        row.main:SetShown(r.dir == "in" and Open(r))
+        row.main:SetText(r.state == "waiting" and "Accept" or "Ready")
+        row.no:SetText(not Open(r) and "Remove" or r.dir == "in" and r.state == "waiting" and "Decline" or "Cancel")
+        row:Show()
+        finished = finished or not Open(r)
+    end
+    for i = #list + 1, #p.rows do p.rows[i]:Hide() end
+    p.content:SetHeight(math.max(#list * 72, 1))
+    p.clear:SetShown(finished)
+    p.empty:SetShown(#list == 0)
+    if req.side == "in" then
+        p.empty.title:SetText("No requests from buyers yet")
+        p.empty.line:SetText(PricedCount() == 0 and "Set a price on a craft first, then buyers can ask you for it."
+            or me.available == false and "Your shop is closed. Open it so buyers can find you." or "When someone asks for one of your crafts, you can accept or decline it here.")
+    else
+        p.empty.title:SetText("You haven't requested anything yet")
+        p.empty.line:SetText("Find a craft you like and click 'Request this craft'. You can follow it here.")
+    end
+    p.empty.go:SetText(req.side == "in" and "Go to My shop" or "Find a crafter")
+    UpdateMinimap()
+end
+
+function req.Build(p)
+    p.rows = {}
+    p["in"] = Button(p, "", 16, -58, 170, function() req.side = "in" Refresh() end, nil, 28, MARK.shop)
+    p.out = Button(p, "", 192, -58, 170, function() req.side = "out" Refresh() end, nil, 28, MARK.ask)
+    p.clear = Button(p, "Clear finished", 502, -58, 136, function()
+        for i = #me.requests, 1, -1 do
+            local r = me.requests[i]
+            if r.dir == req.side and not Open(r) then table.remove(me.requests, i) end
+        end
+        req.Update()
+    end, nil, 28)
+    Arrow(Button(p, "Notifications", 644, -58, 160, req.Menu, nil, 28, MARK.bell))
+    local scroll = CreateFrame("ScrollFrame", nil, p, "UIPanelScrollFrameTemplate")
+    scroll:SetPoint("TOPLEFT", 16, -100)
+    scroll:SetSize(764, 482)
+    scroll.scrollBarHideable = true
+    p.content = CreateFrame("Frame", nil, scroll)
+    p.content:SetSize(764, 1)
+    scroll:SetScrollChild(p.content)
+    local e = CreateFrame("Frame", nil, p)
+    p.empty = e
+    e:SetPoint("TOPLEFT", 16, -230)
+    e:SetSize(788, 160)
+    e.title = Centered(e, 0, 0, 788, "GameFontHighlightLarge")
+    e.line = Centered(e, 0, -30, 788, nil, COLOR.dim)
+    e.go = Button(e, "", 304, -62, 180, function() Go(req.side == "in" and "crafter" or "buyer") end, nil, 30)
+end
+
+-- before a request goes out, the buyer says who brings the materials
+local sheet
+function req.Confirm(l)
+    if not sheet then
+        local cover = CreateFrame("Frame", nil, window)
+        cover:SetAllPoints()
+        cover:SetFrameLevel((window:GetFrameLevel() or 0) + 60)
+        cover:EnableMouse(true)
+        local shade = cover:CreateTexture(nil, "BACKGROUND")
+        shade:SetAllPoints()
+        shade:SetColorTexture(0, 0, 0, 0.65)
+        sheet = Panel(cover, 190, -130, 440, 322)
+        Paint(sheet, COLOR.window, COLOR.frame)
+        sheet.cover = cover
+        sheet.icon = ItemIcon(sheet, 16, -16, 40)
+        sheet.title = Text(sheet, 68, -17, "", "GameFontHighlightMedium", 350)
+        sheet.sub = Text(sheet, 68, -38, "", nil, 350, COLOR.dim)
+        Text(sheet, 16, -76, "Who brings the materials?", "GameFontHighlightMedium")
+        sheet.picks = {}
+        for i, o in ipairs({ { MARK.bag, "I'll bring them", false }, { MARK.crate, "The crafter supplies them", true } }) do
+            local b = Button(sheet, "", i == 1 and 16 or 224, -102, 200, function(self)
+                if self.off then return end
+                sheet.mats = o[3]
+                sheet.Look()
+            end, nil, 120)
+            b.icon = ItemIcon(b, 82, -14, 36)
+            b.icon:Look("Interface\\Icons\\" .. o[1])
+            Centered(b, 6, -60, 188, nil, nil, o[2])
+            b.price = Centered(b, 6, -82, 188, "GameFontHighlightMedium", COLOR.gold)
+            b.mats = o[3]
+            sheet.picks[i] = b
+        end
+        sheet.note = Centered(sheet, 16, -236, 408, nil, COLOR.dim)
+        sheet.send = Button(sheet, "Send request", 16, -266, 268, function()
+            if sheet.mats == nil then return end
+            sheet.cover:Hide()
+            req.New(sheet.l, sheet.mats)
+        end, "main", 36, MARK.ask)
+        Button(sheet, "Cancel", 292, -266, 132, function() sheet.cover:Hide() end, nil, 36)
+        function sheet.Look()
+            for _, b in ipairs(sheet.picks) do b:SetOn(sheet.mats == b.mats) end
+            sheet.send:SetAlpha(sheet.mats == nil and 0.45 or 1)
+            local missing, mats = 0, sheet.l.r.mats or {}
+            for _, m in ipairs(mats) do
+                if C_Item.GetItemCount(m.item) < m.qty then missing = missing + 1 end
+            end
+            sheet.note:SetText(sheet.mats == nil and "Pick one to continue." or sheet.mats and "You only pay. The price includes the materials."
+                or #mats == 0 and "Bring the materials when you meet." or missing == 0 and GOOD .. "You have all the materials with you.|r"
+                or "You're still missing " .. missing .. " of " .. #mats .. " materials.")
+        end
+    end
+    sheet.l = l
+    local title, icon, quality = ItemLook(l.r.item, l.r.name, l.r.icon)
+    sheet.icon:Look(icon, quality)
+    sheet.title:SetText(title)
+    sheet.sub:SetText(Name(l.who) .. " - " .. l.zone .. (TURN[l.turn or 0] and " - " .. TURN[l.turn] or ""))
+    local prices = { l.f.own or false, (WithMats(l.r, l.f, l.markup)) or false }
+    sheet.mats = nil
+    for i, b in ipairs(sheet.picks) do
+        b.off = not prices[i]
+        b:SetAlpha(b.off and 0.45 or 1)
+        b.price:SetText(prices[i] and Short(prices[i]) or "Not offered")
+    end
+    if not prices[1] then sheet.mats = true elseif not prices[2] then sheet.mats = false end
+    sheet.Look()
+    sheet.cover:Show()
 end
 
 local function ShowOnMap(l)
-    if InCombatLockdown() then print("CraftMarket: you can open the map after combat.") return end
+    if InCombatLockdown() then Say("you can open the map after combat.") return end
     local open = C_Map.OpenWorldMap or OpenWorldMap
-    if open then open(l.map) else print("CraftMarket: " .. Name(l.who) .. " is in " .. Location(l) .. ".") end
+    if open then open(l.map) else Say("" .. Name(l.who) .. " is in " .. Location(l) .. ".") end
 end
 
 -- the landing page: buy or sell
 local function BuildHome(h, go)
-    Centered(h, 16, -96, 788, "GameFontHighlightLarge", nil, "Welcome to CraftMarket")
+    Centered(h, 16, -96, 788, "GameFontHighlightLarge", nil, "Welcome to " .. NAME)
     Centered(h, 16, -122, 788, nil, COLOR.dim, "What would you like to do?")
     local function Choice(x, icon, title, line, key)
         local b = Card(h, x, -160, 388, 270, function() go(key) end)
@@ -1519,10 +2077,15 @@ local function BuildHome(h, go)
     end
     h.buy = Choice(16, MARK.find, "I need something crafted", "Pick a profession, compare prices and message a crafter.", "buyer")
     h.sell = Choice(416, MARK.shop, "I'm a crafter", "Set your prices once and let buyers come to you.", "crafter")
-    h.list = Card(h, 16, -442, 788, 68, function() go("shopping") end)
-    ItemIcon(h.list, 16, -15, 38):Look("Interface\\Icons\\" .. MARK.list)
-    Text(h.list, 70, -17, "Shopping list", "GameFontHighlightMedium", 400)
-    h.list.line = Text(h.list, 70, -38, "", nil, 600, COLOR.dim)
+    local function Small(x, icon, title, key)
+        local b = Card(h, x, -442, 388, 68, function() go(key) end)
+        ItemIcon(b, 16, -15, 38):Look("Interface\\Icons\\" .. icon)
+        Text(b, 70, -17, title, "GameFontHighlightMedium", 300)
+        b.line = Text(b, 70, -38, "", nil, 306, COLOR.dim)
+        return b
+    end
+    h.ask = Small(16, MARK.ask, "Requests", "requests")
+    h.list = Small(416, MARK.list, "Shopping list", "shopping")
 end
 
 local function BuildBuyer(page)
@@ -1698,15 +2261,21 @@ local function BuildBuyer(page)
     end
     RightText(d, 14, -140, "GameFontHighlightSmall", 52, COLOR.dim):SetText("Have")
     d.main = Button(d, "", 14, -364, 336, function()
-        if found[d.listing.key] then Whisper(d.listing) return end
+        if found[d.listing.key] then
+            if req.Pending(d.listing.who, d.spell) then req.Show("out")
+            elseif d.listing.asks then req.Confirm(d.listing)
+            else Whisper(d.listing) end
+            return
+        end
         selected.crafter = tonumber(d.listing.key:match("#(%d+)$"))
         picking.crafter, shopProf = false, nil
         Go("crafter")
     end, "main", 36)
+    d.whisper = Button(d, "Whisper", 240, -364, 110, function() Whisper(d.listing) end, nil, 36, MARK.letter)
     Button(d, "Add mats to list", 14, -408, 124, function()
-        if not d.mats or #d.mats == 0 then print("CraftMarket: no materials known for this craft.") return end
+        if not d.mats or #d.mats == 0 then Say("no materials known for this craft.") return end
         for _, m in ipairs(d.mats) do me.shop[m.item] = (me.shop[m.item] or 0) + m.qty end
-        print("CraftMarket: added to your shopping list.")
+        Say("added to your shopping list.")
         DrawShop()
     end, nil, 26, MARK.list)
     d.map = Button(d, "Show on map", 143, -408, 108, function() ShowOnMap(d.listing) end, nil, 26, MARK.map)
@@ -1720,7 +2289,7 @@ end
 
 -- opening the profession lets us read its recipes; the game only allows this from a click
 local function OpenProfession(line)
-    if InCombatLockdown() then print("CraftMarket: you can open your profession after combat.") return end
+    if InCombatLockdown() then Say("you can open your profession after combat.") return end
     if C_TradeSkillUI.OpenTradeSkill then pcall(C_TradeSkillUI.OpenTradeSkill, line) end
 end
 
@@ -1831,9 +2400,10 @@ function CreateWindow()
     f.sync, f.tabs = {}, {} -- sync redraws settings that can also be changed on the options page
     tinsert(UISpecialFrames, "CraftMarketFrame")
     Icon(f, 14, -10, 26):SetTexture(LOGO)
-    Text(f, 48, -16, "CraftMarket", "GameFontHighlightLarge")
-    for _, t in ipairs({ { "home", "Home", 170, 74, MARK.home }, { "buyer", "Find a crafter", 248, 126, MARK.find }, { "crafter", "My shop", 378, 92, MARK.shop },
-        { "shopping", "Shopping list", 474, 150, MARK.list } }) do
+    Text(f, 48, -8, "CraftMarket", "GameFontHighlightLarge")
+    Text(f, 48, -26, "Forever", nil, nil, COLOR.gold)
+    for _, t in ipairs({ { "home", "Home", 146, 66, MARK.home }, { "buyer", "Find a crafter", 214, 116, MARK.find }, { "crafter", "My shop", 332, 86, MARK.shop },
+        { "requests", "Requests", 420, 116, MARK.ask }, { "shopping", "Shopping list", 538, 140, MARK.list } }) do
         local key = t[1]
         local page = CreateFrame("Frame", nil, f)
         page:SetAllPoints()
@@ -1845,7 +2415,7 @@ function CreateWindow()
         f[key] = page
         f.tabs[key] = Button(f, t[2], t[3], -10, t[4], function() Go(key) end, "tab", 35, t[5])
     end
-    Arrow(Button(f, "Options", 676, -12, 98, OptionsMenu, nil, nil, MARK.options))
+    Arrow(Button(f, "Options", 684, -12, 94, OptionsMenu, nil, nil, MARK.options))
     local line = f:CreateTexture(nil, "ARTWORK")
     line:SetPoint("TOPLEFT", 1, -45)
     line:SetSize(818, 1)
@@ -1853,6 +2423,7 @@ function CreateWindow()
     BuildHome(f.home, Go)
     BuildBuyer(f.buyer)
     BuildCrafter(f.crafter, f.sync)
+    req.Build(f.requests)
     BuildShopping(f.shopping)
     f:Hide()
     return f
@@ -1918,44 +2489,71 @@ function UpdateMinimap()
             end)
         end)
         mini:SetScript("OnDragStop", function(self) self:SetScript("OnUpdate", nil) end)
-        mini:SetScript("OnClick", Toggle)
+        -- the alert: a pulsing glow and the number of requests that need a look
+        mini.alert = mini:CreateTexture(nil, "OVERLAY", nil, 2)
+        mini.alert:SetPoint("CENTER")
+        mini.alert:SetSize(58, 58)
+        mini.alert:SetTexture(GLOW)
+        mini.alert:SetBlendMode("ADD")
+        mini.pulse = mini.alert:CreateAnimationGroup()
+        mini.pulse:SetLooping("BOUNCE")
+        local fade = mini.pulse:CreateAnimation("Alpha")
+        fade:SetFromAlpha(1)
+        fade:SetToAlpha(0.25)
+        fade:SetDuration(0.7)
+        mini.count = mini:CreateFontString(nil, "OVERLAY", "NumberFontNormal")
+        mini.count:SetPoint("BOTTOMRIGHT", 2, -2)
+        mini:SetScript("OnClick", function()
+            if req.Attention() > 0 then req.Show(req.Attention("in") > 0 and "in" or "out") else Toggle() end
+        end)
         mini:SetScript("OnEnter", function(self)
             GameTooltip:SetOwner(self, "ANCHOR_LEFT")
-            GameTooltip:AddLine("CraftMarket")
-            GameTooltip:AddLine("Click to open, drag to move", 1, 1, 1)
+            GameTooltip:AddLine(NAME)
+            local n = req.Attention()
+            if n > 0 then GameTooltip:AddLine(req.Attention("in") > 0 and req.Summary() or "There is news about your requests", 0.95, 0.79, 0.36) end
+            GameTooltip:AddLine(n > 0 and "Click to see it, drag to move" or "Click to open, drag to move", 1, 1, 1)
             GameTooltip:Show()
         end)
         mini:SetScript("OnLeave", function() GameTooltip:Hide() end)
         Place()
     end
-    mini:SetShown(CraftMarketDB.minimap ~= false)
+    -- with the button hidden, it still appears while something needs you, if you chose that kind of notification
+    local n = me and req.On("minimap") and req.Attention() or 0
+    mini:SetShown(CraftMarketDB.minimap ~= false or n > 0)
+    mini.alert:SetShown(n > 0)
+    mini.count:SetText(n > 0 and n or "")
+    if n > 0 then mini.pulse:Play() else mini.pulse:Stop() end
 end
 
--- the page under Options > AddOns > CraftMarket
+-- the page under Options > AddOns > CraftMarket Forever
 local function CreateOptions()
     if options or not (Settings and Settings.RegisterCanvasLayoutCategory) then return end
     options = CreateFrame("Frame")
     options:Hide()
     Icon(options, 16, -14, 32):SetTexture(LOGO)
-    Text(options, 56, -22, "CraftMarket", "GameFontNormalLarge")
-    local checks, y = {}, -60
-    local function Check(label, store, key, onByDefault)
+    Text(options, 56, -22, NAME, "GameFontNormalLarge")
+    local checks, x, y = {}, 16, -60
+    local function Box(label, get, set)
         local b = CreateFrame("CheckButton", nil, options, "UICheckButtonTemplate")
-        b:SetPoint("TOPLEFT", 16, y)
-        Text(options, 50, y - 10, label, "GameFontHighlight")
-        checks[#checks + 1] = function()
+        b:SetPoint("TOPLEFT", x, y)
+        Text(options, x + 34, y - 10, label, "GameFontHighlight")
+        checks[#checks + 1] = function() b:SetChecked(get()) end
+        b:SetScript("OnClick", function(self) set(self:GetChecked() and true or false) end)
+        y = y - 30
+    end
+    local function Check(label, store, key, onByDefault)
+        Box(label, function()
             local v = store()[key]
-            if onByDefault then b:SetChecked(v ~= false) else b:SetChecked(v and true or false) end
-        end
-        b:SetScript("OnClick", function(self)
-            store()[key] = self:GetChecked() and true or false
+            if onByDefault then return v ~= false end
+            return v and true or false
+        end, function(v)
+            store()[key] = v
             UpdateMinimap()
             Changed()
         end)
-        y = y - 30
     end
     local function Heading(label)
-        Text(options, 20, y - 8, label, "GameFontNormal")
+        Text(options, x + 4, y - 8, label, "GameFontNormal")
         y = y - 28
     end
     local function Account() return CraftMarketDB end
@@ -1964,13 +2562,13 @@ local function CreateOptions()
     Check("Show the minimap button", Account, "minimap", true)
     Check("Show crafters on the world map", Account, "mapPins", true)
     Check("Make crafter pins glow", Account, "glow", true)
-    Check("Show all my recipes, including low-level ones", Account, "showAll", false)
+    Check("Show all my recipes", Account, "showAll", false)
     Heading("Crafting (this character)")
-    Check("Open my shop: let buyers find my priced crafts", Character, "available", true)
+    Check("Open my shop, so buyers can find me", Character, "available", true)
     Check("Share my map spot", Character, "shareSpot", true)
     local turn = Arrow(Button(options, "", 20, y - 8, 220, TurnMenu))
-    Arrow(Button(options, "Professions on map", 250, y - 8, 180, ProfMenu))
-    y = y - 46
+    Arrow(Button(options, "My professions on the map", 20, y - 40, 220, ProfMenu))
+    y = y - 78
     Heading("Window size")
     local size = Panel(options, 20, y - 10, 220, 14, "Slider")
     Paint(size, COLOR.field, COLOR.line)
@@ -1987,10 +2585,22 @@ local function CreateOptions()
         percent:SetText(value .. "%")
         SetWindowScale(value / 100)
     end)
-    Button(options, "Open CraftMarket", 20, y - 46, 220, function()
+    Button(options, "Open " .. NAME, 20, y - 46, 220, function()
         if SettingsPanel and HideUIPanel then HideUIPanel(SettingsPanel) end
         if not window or not window:IsShown() then SlashCmdList["CRAFTMARKET"]("") end
     end)
+    -- second column
+    x, y = 346, -60
+    Heading("Tell me about requests with a...")
+    for _, w in ipairs(req.WAYS) do
+        Box(Mark(w[3], 16) .. w[2], function() return req.On(w[1]) end, function() req.Flip(w[1]) end)
+    end
+    Button(options, "Try it", x + 4, y - 6, 110, req.Test, nil, nil, MARK.bell)
+    y = y - 40
+    Heading("Crafters to show on the world map")
+    for _, line in ipairs(PROF_ORDER) do
+        Box(Mark(ProfIcon(ProfName(line)), 16) .. ProfName(line), function() return MapShows(line) end, function() ToggleMap(line) end)
+    end
     function options.sync()
         for _, check in ipairs(checks) do check() end
         size:SetValue((CraftMarketDB.scale or 1) * 100)
@@ -1998,7 +2608,7 @@ local function CreateOptions()
     end
     options:SetScript("OnShow", options.sync)
     options.sync()
-    options.category = Settings.RegisterCanvasLayoutCategory(options, "CraftMarket")
+    options.category = Settings.RegisterCanvasLayoutCategory(options, NAME)
     Settings.RegisterAddOnCategory(options.category)
 end
 
@@ -2006,6 +2616,7 @@ SLASH_CRAFTMARKET1 = "/craftmarket"
 SLASH_CRAFTMARKET2 = "/cm"
 SlashCmdList["CRAFTMARKET"] = function(arg)
     if arg == "list" then OpenShop() return end
+    if arg == "requests" then req.Show(req.Attention("in") > 0 and "in" or nil) return end
     if arg == "options" and options then OpenOptions() return end
     if arg == "mats" then
         local total, with = 0, 0
@@ -2013,7 +2624,7 @@ SlashCmdList["CRAFTMARKET"] = function(arg)
             total = total + 1
             if r.mats and #r.mats > 0 then with = with + 1 end
         end
-        print("CraftMarket: " .. with .. " of " .. total .. " recipes have materials.")
+        Say("" .. with .. " of " .. total .. " recipes have materials.")
         return
     end
     Toggle()
@@ -2044,7 +2655,7 @@ end
 
 local events = CreateFrame("Frame")
 for _, e in ipairs({ "PLAYER_LOGIN", "TRADE_SKILL_SHOW", "TRADE_SKILL_LIST_UPDATE", "GET_ITEM_INFO_RECEIVED", "CHAT_MSG_ADDON",
-    "AUCTION_HOUSE_BROWSE_RESULTS_UPDATED", "AUCTION_HOUSE_BROWSE_RESULTS_ADDED", "AUCTION_HOUSE_SHOW", "AUCTION_HOUSE_CLOSED", "BAG_UPDATE_DELAYED" }) do
+    "AUCTION_HOUSE_BROWSE_RESULTS_UPDATED", "AUCTION_HOUSE_BROWSE_RESULTS_ADDED", "AUCTION_HOUSE_SHOW", "AUCTION_HOUSE_CLOSED", "BAG_UPDATE_DELAYED", "PLAYER_REGEN_ENABLED" }) do
     events:RegisterEvent(e)
 end
 events:SetScript("OnEvent", function(_, event, prefix, msg, _, sender)
@@ -2057,13 +2668,16 @@ events:SetScript("OnEvent", function(_, event, prefix, msg, _, sender)
         CraftMarketDB.chars = CraftMarketDB.chars or {}
         CraftMarketDB.ah = CraftMarketDB.ah or {}
         CraftMarketDB.favs = CraftMarketDB.favs or {}
+        CraftMarketDB.notify = CraftMarketDB.notify or {}
+        CraftMarketDB.mapHide = CraftMarketDB.mapHide or {}
         C_ChatInfo.RegisterAddonMessagePrefix(PREFIX)
         C_Timer.After(10, function() JoinTemporaryChannel(CHANNEL) end)
         -- send replies slowly so the game doesn't drop them
         C_Timer.NewTicker(1.1, function()
-            local nextMsg = table.remove(queue, 1)
+            local nextMsg = table.remove(req.urgent, 1) or table.remove(queue, 1)
             if nextMsg then Send(nextMsg[2], "WHISPER", nextMsg[1]) end
         end)
+        C_Timer.NewTicker(5, function() if me then req.Tend() end end)
         UpdateMinimap()
         if WorldMapFrame then
             WorldMapFrame:HookScript("OnShow", UpdatePins)
@@ -2074,6 +2688,8 @@ events:SetScript("OnEvent", function(_, event, prefix, msg, _, sender)
         CraftMarketDB.chars[key] = me
         me.shop = me.shop or {}
         me.mapProfs = me.mapProfs or {}
+        me.requests = me.requests or {}
+        C_Timer.After(12, req.Resume)
         -- 0.11.0 could save crafts under the wrong profession. Prices are kept separately, so
         -- a craft removed here gets its price back when its profession window is next opened
         for id, r in pairs(me.recipes) do
@@ -2085,10 +2701,11 @@ events:SetScript("OnEvent", function(_, event, prefix, msg, _, sender)
         for _, f in pairs(me.fees) do
             if f.own or f.incl or f.mats then saved = saved + 1 end
         end
-        print("CraftMarket 0.13.0 loaded. Saved fees found: " .. saved .. ". Type /cm to open it.")
+        print(NAME .. " 0.14.0 loaded. Saved fees found: " .. saved .. ". Type /cm to open it.")
         return
     end
     if not me then return end
+    if event == "PLAYER_REGEN_ENABLED" then req.Pop() return end
     if event == "AUCTION_HOUSE_SHOW" or event == "AUCTION_HOUSE_CLOSED" then ahOpen = event == "AUCTION_HOUSE_SHOW" return end
     if event == "AUCTION_HOUSE_BROWSE_RESULTS_UPDATED" then
         local results = C_AuctionHouse.GetBrowseResults()
