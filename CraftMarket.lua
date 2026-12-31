@@ -1,5 +1,6 @@
--- CraftMarket 0.11.1: a crafting marketplace. Crafters set prices, buyers search and whisper.
-local LOGO, GLOW = "Interface\\AddOns\\CraftMarket\\Icon", "Interface\\AddOns\\CraftMarket\\Glow"
+-- CraftMarket 0.12.0: a crafting marketplace. Crafters set prices, buyers search and whisper.
+local ART = "Interface\\AddOns\\CraftMarket\\"
+local LOGO, GLOW = ART .. "Icon", ART .. "Glow"
 local window, me, filter, nearest = nil, nil, "", false
 local CreateWindow, UpdateMinimap, FindCrafters
 local view, selected, Refresh = "buyer", {}, nil
@@ -256,7 +257,7 @@ end
 local PREFIX, CHANNEL = "CraftMkt", "CraftMarketNet"
 local found, queue, asked, token = {}, {}, {}, tostring(math.random(100000, 999999))
 local spots, lastAsk = {}, nil -- map spots crafters shared; the last search we sent
-local profFilter, slotFilter, zoneFilter, maxPrice
+local profFilter, slotFilter, zoneFilter, maxPrice, whoFilter
 local withMats = false -- which price to compare: false = buyer brings mats, true = mats included
 local guildOnly = false
 
@@ -352,10 +353,10 @@ end
 
 local function Crafters()
     local people = {}
-    local function add(who, prof, map, x, y)
+    local function add(who, prof, map, x, y, n)
         if not (map and x and y) or map == 0 then return end
         local c = people[who] or { who = who, profs = {}, map = map, x = x, y = y }
-        c.profs[prof] = true
+        c.profs[prof] = (c.profs[prof] or 0) + (n or 1)
         people[who] = c
     end
     for _, l in pairs(found) do add(l.who, l.r.prof, l.map, l.x, l.y) end
@@ -367,15 +368,31 @@ local function Crafters()
         local map = C_Map.GetBestMapForUnit("player")
         local pos = map and C_Map.GetPlayerMapPosition(map, "player")
         if pos then
+            local priced = {}
+            for id in pairs(me.fees) do
+                if Priced(id) then local prof = me.recipes[id].prof priced[prof] = (priced[prof] or 0) + 1 end
+            end
             for _, prof in ipairs(MyProfs()) do
-                if OnMap(prof) then add("You", prof, map, pos.x, pos.y) end
+                if OnMap(prof) then add("You", prof, map, pos.x, pos.y, priced[prof]) end
             end
         end
     end
     return people
 end
 
-local UpdatePins
+-- each profession's own icon, by skill line so it also works in other languages
+local PROF_ICONS = { [129] = { "First Aid", "Spell_Holy_SealOfSacrifice" }, [164] = { "Blacksmithing", "Trade_BlackSmithing" },
+    [165] = { "Leatherworking", "Trade_LeatherWorking" }, [171] = { "Alchemy", "Trade_Alchemy" }, [185] = { "Cooking", "INV_Misc_Food_15" },
+    [197] = { "Tailoring", "Trade_Tailoring" }, [202] = { "Engineering", "Trade_Engineering" }, [333] = { "Enchanting", "Trade_Engraving" } }
+local function ProfIcon(prof)
+    for line, p in pairs(PROF_ICONS) do
+        local ok, info = pcall(C_TradeSkillUI.GetProfessionInfoBySkillLineID, line)
+        if prof == p[1] or (ok and info and info.professionName == prof) then return "Interface\\Icons\\" .. p[2] end
+    end
+    return LOGO
+end
+
+local UpdatePins, OpenCrafter
 local function MapMenu()
     MenuUtil.CreateContextMenu(mapButton, function(_, root)
         root:CreateButton("All professions", function() mapProf = nil UpdatePins() end)
@@ -391,8 +408,72 @@ local function MapMenu()
     end)
 end
 
+-- above the map's own shading but under all of its icons, so flight points and quests stay on top
+local function PinLevel()
+    local ok, level = pcall(function() return WorldMapFrame:GetPinFrameLevelsManager():GetValidFrameLevel("PIN_FRAME_LEVEL_MAP_HIGHLIGHT") end)
+    return (ok and type(level) == "number" and level > 0 and level or 2008) + 1
+end
+
+-- a round profession badge with a light that circles it
+local function CreatePin(canvas)
+    local p = CreateFrame("Frame", nil, canvas)
+    p:SetSize(26, 26)
+    p:EnableMouse(true)
+    p.halo = p:CreateTexture(nil, "BACKGROUND")
+    p.halo:SetPoint("CENTER")
+    p.halo:SetSize(50, 50)
+    p.halo:SetTexture(GLOW)
+    p.halo:SetBlendMode("ADD")
+    p.halo:SetVertexColor(1, 0.85, 0.4, 0.7)
+    p.icon = p:CreateTexture(nil, "ARTWORK")
+    p.icon:SetPoint("CENTER")
+    p.icon:SetSize(22, 22)
+    p.icon:SetTexCoord(0.07, 0.93, 0.07, 0.93)
+    local mask = p:CreateMaskTexture()
+    mask:SetTexture("Interface\\CharacterFrame\\TempPortraitAlphaMask", "CLAMPTOBLACKADDITIVE", "CLAMPTOBLACKADDITIVE")
+    mask:SetPoint("CENTER")
+    mask:SetSize(22, 22)
+    p.icon:AddMaskTexture(mask)
+    local ring = p:CreateTexture(nil, "OVERLAY", nil, 1)
+    ring:SetPoint("CENTER")
+    ring:SetSize(44, 44)
+    ring:SetTexture(ART .. "Ring")
+    p.glow = p:CreateTexture(nil, "OVERLAY", nil, 2)
+    p.glow:SetPoint("CENTER")
+    p.glow:SetSize(44, 44)
+    p.glow:SetTexture(ART .. "Swoosh")
+    p.glow:SetBlendMode("ADD")
+    p.spin = p.glow:CreateAnimationGroup()
+    p.spin:SetLooping("REPEAT")
+    local turn = p.spin:CreateAnimation("Rotation")
+    turn:SetDegrees(-360)
+    turn:SetOrigin("CENTER", 0, 0)
+    turn:SetDuration(2)
+    turn:SetSmoothing("IN_OUT")
+    p.count = p:CreateFontString(nil, "OVERLAY", "NumberFontNormal")
+    p.count:SetPoint("BOTTOMRIGHT", 6, -5)
+    p:SetScript("OnEnter", function(self)
+        GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+        GameTooltip:AddLine(#self.lines > 1 and #self.lines .. " crafters" or "Crafter")
+        for i = 1, math.min(#self.lines, 15) do GameTooltip:AddLine(self.lines[i], 1, 1, 1) end
+        if #self.lines > 15 then GameTooltip:AddLine("and " .. (#self.lines - 15) .. " more") end
+        GameTooltip:AddLine(self.people[1] == "You" and #self.people == 1 and "Click to open your shop" or "Click to see prices", 0.72, 0.69, 0.78)
+        GameTooltip:Show()
+    end)
+    p:SetScript("OnLeave", function() GameTooltip:Hide() end)
+    p:SetScript("OnMouseUp", function(self, button)
+        if button ~= "LeftButton" then return end
+        if #self.people == 1 then OpenCrafter(self.people[1]) return end
+        local people = self.people
+        MenuUtil.CreateContextMenu(self, function(_, root)
+            for i, who in ipairs(people) do root:CreateButton(self.lines[i], function() OpenCrafter(who) end) end
+        end)
+    end)
+    return p
+end
+
+local pinScale -- the map zoom the pins were last drawn for
 function UpdatePins()
-    for _, p in ipairs(pins) do p:Hide() end
     if not CraftMarketDB or not WorldMapFrame or not WorldMapFrame:IsShown() then return end
     local enabled = CraftMarketDB.mapPins ~= false
     if not mapButton then
@@ -400,76 +481,74 @@ function UpdatePins()
         mapButton:ClearAllPoints()
         mapButton:SetPoint("BOTTOMLEFT", 8, 8)
         mapButton:SetFrameLevel(3000)
+        -- pins sit on the map, so without this they would grow when you zoom in
+        CreateFrame("Frame", nil, WorldMapFrame):SetScript("OnUpdate", function()
+            if WorldMapFrame:GetCanvas():GetScale() ~= pinScale then UpdatePins() end
+        end)
     end
     mapButton:SetShown(enabled)
-    if not enabled then return end
     mapButton:SetText((mapFavs and "Favourite " or "Crafters: ") .. (mapProf or "all professions"))
     local canvas, map = WorldMapFrame:GetCanvas(), WorldMapFrame:GetMapID()
-    local groups = {}
-    for who, c in pairs(Crafters()) do
+    pinScale = canvas:GetScale()
+    if pinScale <= 0 then return end
+    local w, h, list, groups = canvas:GetWidth() * pinScale, canvas:GetHeight() * pinScale, {}, {}
+    for who, c in pairs(enabled and Crafters() or {}) do
         if (not mapProf or c.profs[mapProf]) and (not mapFavs or CraftMarketDB.favs[who]) then
             local x, y = Project(c.map, c.x, c.y, map)
-            if x then
-                local cell = math.floor(x * 50) .. ":" .. math.floor(y * 50)
-                local g = groups[cell] or { x = x, y = y, lines = {} }
-                local profs = {}
-                for prof in pairs(c.profs) do profs[#profs + 1] = prof end
-                table.sort(profs)
-                g.fav = g.fav or CraftMarketDB.favs[who]
-                g.lines[#g.lines + 1] = who .. " - " .. table.concat(profs, ", ")
-                groups[cell] = g
+            if x then c.px, c.py, c.fav = x * w, y * h, CraftMarketDB.favs[who] and true or false list[#list + 1] = c end
+        end
+    end
+    -- favourites first, then by name, so pins don't swap places while you zoom
+    table.sort(list, function(a, b)
+        if a.fav ~= b.fav then return a.fav end
+        return a.who < b.who
+    end)
+    -- crafters whose badges would overlap share one; zoom in and they separate
+    for _, c in ipairs(list) do
+        local g
+        for _, o in ipairs(groups) do
+            if (o.px - c.px) ^ 2 + (o.py - c.py) ^ 2 < 24 ^ 2 then g = o break end
+        end
+        if not g then
+            g = { px = c.px, py = c.py, fav = c.fav, lines = {}, people = {}, profs = {} }
+            groups[#groups + 1] = g
+        end
+        local profs = {}
+        for prof, n in pairs(c.profs) do
+            profs[#profs + 1] = prof
+            g.profs[prof] = (g.profs[prof] or 0) + n
+        end
+        table.sort(profs)
+        g.lines[#g.lines + 1] = c.who .. " - " .. table.concat(profs, ", ")
+        g.people[#g.people + 1] = c.who
+    end
+    for i, g in ipairs(groups) do
+        local p = pins[i] or CreatePin(canvas)
+        pins[i] = p
+        -- the badge shows the profession with the most priced crafts
+        local best = mapProf
+        if not best then
+            for prof, n in pairs(g.profs) do
+                if not best or n > g.profs[best] or (n == g.profs[best] and prof < best) then best = prof end
             end
         end
-    end
-    local n = 0
-    for _, g in pairs(groups) do
-        n = n + 1
-        local p = pins[n]
-        if not p then
-            p = CreateFrame("Frame", nil, canvas)
-            p:SetSize(24, 24)
-            p:SetFrameLevel(2500)
-            p:EnableMouse(true)
-            -- soft glow behind the icon that slowly fades in and out
-            p.glow = p:CreateTexture(nil, "BACKGROUND")
-            p.glow:SetPoint("CENTER")
-            p.glow:SetTexture(GLOW)
-            p.glow:SetBlendMode("ADD")
-            local pulse = p.glow:CreateAnimationGroup()
-            pulse:SetLooping("BOUNCE")
-            local fade = pulse:CreateAnimation("Alpha")
-            fade:SetFromAlpha(1)
-            fade:SetToAlpha(0.35)
-            fade:SetDuration(1.1)
-            fade:SetSmoothing("IN_OUT")
-            pulse:Play()
-            local t = p:CreateTexture(nil, "ARTWORK")
-            t:SetAllPoints()
-            t:SetTexture(LOGO)
-            p.count = p:CreateFontString(nil, "OVERLAY", "NumberFontNormal")
-            p.count:SetPoint("BOTTOMRIGHT", 3, -3)
-            p:SetScript("OnEnter", function(self)
-                GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
-                GameTooltip:AddLine("CraftMarket crafters")
-                for i = 1, math.min(#self.lines, 15) do GameTooltip:AddLine(self.lines[i], 1, 1, 1) end
-                if #self.lines > 15 then GameTooltip:AddLine("and " .. (#self.lines - 15) .. " more") end
-                GameTooltip:Show()
-            end)
-            p:SetScript("OnLeave", function() GameTooltip:Hide() end)
-            pins[n] = p
-        end
-        local scale = 1 / canvas:GetScale()
-        p.lines = g.lines
-        p.glow:SetShown(CraftMarketDB.glow ~= false)
-        -- favourites glow bigger and brighter
-        if g.fav then p.glow:SetSize(64, 64) p.glow:SetVertexColor(1, 0.95, 0.55)
-        else p.glow:SetSize(48, 48) p.glow:SetVertexColor(1, 0.65, 0.1) end
+        p.lines, p.people = g.lines, g.people
+        p.icon:SetTexture(ProfIcon(best))
         p.count:SetText(#g.lines > 1 and #g.lines or "")
+        local glow = CraftMarketDB.glow ~= false
+        p.halo:SetShown(glow and g.fav)
+        p.glow:SetShown(glow)
+        if g.fav then p.glow:SetVertexColor(1, 1, 0.85) else p.glow:SetVertexColor(1, 0.82, 0.45) end
+        -- same size on screen at every zoom; favourites are a little bigger
+        local scale = (g.fav and 1.2 or 1) / pinScale
+        p:SetFrameLevel(PinLevel())
         p:SetScale(scale)
         p:ClearAllPoints()
-        p:SetPoint("CENTER", canvas, "TOPLEFT", g.x * canvas:GetWidth() / scale, -g.y * canvas:GetHeight() / scale)
+        p:SetPoint("CENTER", canvas, "TOPLEFT", g.px / pinScale / scale, -g.py / pinScale / scale)
         p:Show()
+        if glow and not p.spin:IsPlaying() then p.spin:Play() end
     end
+    for i = #groups + 1, #pins do pins[i]:Hide() end
 end
 
 local function Where()
@@ -565,6 +644,7 @@ function FindCrafters(text)
         return
     end
     lastAsk = { text = text, time = GetTime() }
+    whoFilter = nil
     wipe(found)
     wipe(spots)
     UpdatePins()
@@ -681,7 +761,7 @@ local function Listings()
         local mine, price = GetGuildInfo("player"), PriceOf(l)
         if (not favOnly or CraftMarketDB.favs[l.who]) and (not guildOnly or (mine and l.guild == mine)) and (l.f.own or WithMats(l.r, l.f, l.markup)) and Matches(l.r, filter)
             and (not profFilter or l.r.prof == profFilter) and (not slotFilter or Category(l.r) == slotFilter)
-            and (not zoneFilter or l.zone == zoneFilter) and (not maxPrice or (price and price <= maxPrice)) then
+            and (not zoneFilter or l.zone == zoneFilter) and (not whoFilter or l.who == whoFilter) and (not maxPrice or (price and price <= maxPrice)) then
             out[#out + 1] = l
         end
     end
@@ -924,7 +1004,7 @@ end
 local function Name(who) return Ambiguate and Ambiguate(who, "none") or who end
 
 local function DrawEmpty(e)
-    local filtered = profFilter or slotFilter or zoneFilter or maxPrice or favOnly or guildOnly
+    local filtered = profFilter or slotFilter or zoneFilter or maxPrice or favOnly or guildOnly or whoFilter
     local title, line, action
     if not lastAsk then
         title, line, action = "What do you need crafted?", "Type it above and press Enter, or look at everything crafters offer right now.", "Browse all crafts"
@@ -961,7 +1041,9 @@ local function DrawBuyer()
     end
     Fill(b.list, cards, "buyer")
     b.empty:SetShown(#cards == 0)
-    b.count:SetShown(#cards > 0)
+    b.who:SetShown(whoFilter ~= nil)
+    b.who:SetText(whoFilter and "Only " .. Name(whoFilter) .. " - show everyone" or "")
+    b.count:SetShown(#cards > 0 and not whoFilter)
     b.sort:SetShown(#cards > 0)
     b.count:SetText(#cards .. (#cards == 1 and " result" or " results") .. (lastAsk and GetTime() - lastAsk.time < 6 and ", still asking..." or ""))
     if #cards == 0 then DrawEmpty(b.empty) end
@@ -1277,6 +1359,11 @@ local function BuildBuyer(b)
     end)
 
     b.count = Text(b, 16, -142, "", nil, 240, COLOR.dim)
+    -- shown after clicking a crafter's pin on the map
+    b.who = Button(b, "", 16, -136, 264, function() whoFilter = nil Refresh() end)
+    b.who:SetOn(true)
+    resets[#resets + 1] = function() whoFilter = nil end
+    b.reset = function() for _, reset in ipairs(resets) do reset() end end
     b.sort = Button(b, "Cheapest first", 286, -136, 120, function(self)
         nearest = not nearest
         self:SetText(nearest and "My zone first" or "Cheapest first")
@@ -1294,7 +1381,7 @@ local function BuildBuyer(b)
     e.line:SetJustifyH("CENTER")
     e.action = Button(e, "", 304, -62, 180, function(self)
         if self:GetText() == "Clear filters" then
-            for _, reset in ipairs(resets) do reset() end
+            b.reset()
             Refresh()
         else
             b.search:SetText("")
@@ -1436,6 +1523,21 @@ function CreateWindow()
     BuildShopping(f.shopping)
     f:Hide()
     return f
+end
+
+-- clicking a pin on the world map
+function OpenCrafter(who)
+    window = window or CreateWindow()
+    -- keep the window in front of the map
+    local strata = WorldMapFrame:GetFrameStrata()
+    window:SetFrameStrata((strata == "FULLSCREEN" or strata == "FULLSCREEN_DIALOG") and "FULLSCREEN_DIALOG" or "DIALOG")
+    window:Show()
+    if who == "You" then Go("crafter") return end
+    local b = window.buyer
+    b.search:SetText("")
+    b.reset()
+    whoFilter, b.list.picked = who, nil
+    Go("buyer")
 end
 
 -- window size from the options page
@@ -1649,7 +1751,7 @@ events:SetScript("OnEvent", function(_, event, prefix, msg, _, sender)
         for _, f in pairs(me.fees) do
             if f.own or f.incl or f.mats then saved = saved + 1 end
         end
-        print("CraftMarket 0.11.1 loaded. Saved fees found: " .. saved .. ". Type /cm to open it.")
+        print("CraftMarket 0.12.0 loaded. Saved fees found: " .. saved .. ". Type /cm to open it.")
         return
     end
     if not me then return end
