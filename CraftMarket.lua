@@ -1,7 +1,8 @@
--- CraftMarket 0.10.2: landing page, crafter pricing and a preview of the buyer view.
+-- CraftMarket 0.11.0: a crafting marketplace. Crafters set prices, buyers search and whisper.
+local LOGO, GLOW = "Interface\\AddOns\\CraftMarket\\Icon", "Interface\\AddOns\\CraftMarket\\Glow"
 local window, me, filter, nearest = nil, nil, "", false
 local CreateWindow, UpdateMinimap, FindCrafters
-local view, selected, Refresh = "home", {}, nil
+local view, selected, Refresh = "buyer", {}, nil
 
 local function Money(c)
     if not c then return "|cff808080not offered|r" end
@@ -33,21 +34,46 @@ local function ItemLook(id, fallbackName, fallbackIcon)
     local name, _, q = C_Item.GetItemInfo(id)
     if not name then C_Item.RequestLoadItemDataByID(id) end
     local color = q and ITEM_QUALITY_COLORS[q].hex or "|cffffffff"
-    return color .. (name or fallbackName or "Loading...") .. "|r", C_Item.GetItemIconByID(id) or fallbackIcon or 134400
+    return color .. (name or fallbackName or "Loading...") .. "|r", C_Item.GetItemIconByID(id) or fallbackIcon or 134400, q
 end
 
-local function Text(parent, x, y, str, font, width)
-    local t = parent:CreateFontString(nil, "OVERLAY", font or "GameFontHighlightSmall")
+-- the look: dark purple like the icon, with gold kept for prices and the main button
+local WHITE = "Interface\\Buttons\\WHITE8X8"
+local COLOR = {
+    window = { 0.08, 0.07, 0.11, 0.98 }, panel = { 0.11, 0.095, 0.15, 1 }, field = { 0.045, 0.04, 0.065, 1 },
+    button = { 0.15, 0.13, 0.2, 1 }, over = { 0.22, 0.19, 0.3, 1 }, on = { 0.3, 0.19, 0.42, 1 },
+    line = { 0.29, 0.25, 0.37, 1 }, violet = { 0.66, 0.44, 0.9, 1 }, frame = { 0.54, 0.43, 0.18, 1 },
+    gold = { 0.95, 0.79, 0.36, 1 }, bright = { 1, 0.88, 0.5, 1 }, ink = { 0.14, 0.1, 0.02, 1 },
+    text = { 0.94, 0.92, 0.87, 1 }, dim = { 0.72, 0.69, 0.78, 1 }, none = { 0, 0, 0, 0 },
+}
+
+local function Paint(f, fill, line)
+    f:SetBackdropColor(unpack(fill))
+    f:SetBackdropBorderColor(unpack(line))
+end
+
+local function Text(parent, x, y, str, font, width, color)
+    local t = parent:CreateFontString(nil, "OVERLAY", font or "GameFontHighlight")
     t:SetPoint("TOPLEFT", x, y)
     t:SetJustifyH("LEFT")
+    t:SetTextColor(unpack(color or COLOR.text))
     if width then t:SetWidth(width) t:SetWordWrap(false) end
     t:SetText(str or "")
     return t
 end
 
-local function Tip(owner, item, spell)
+-- text that lines up on the right; x is the distance from the right edge
+local function RightText(parent, x, y, font, width, color)
+    local t = Text(parent, 0, 0, "", font, width, color)
+    t:ClearAllPoints()
+    t:SetPoint("TOPRIGHT", -x, y)
+    t:SetJustifyH("RIGHT")
+    return t
+end
+
+local function Tip(owner, item, spell, side)
     if not item and not spell then return end
-    GameTooltip:SetOwner(owner, "ANCHOR_RIGHT")
+    GameTooltip:SetOwner(owner, side or "ANCHOR_RIGHT")
     if item then GameTooltip:SetItemByID(item) else GameTooltip:SetSpellByID(spell) end
     GameTooltip:Show()
 end
@@ -56,10 +82,8 @@ local function Panel(parent, x, y, w, h, kind)
     local p = CreateFrame(kind or "Frame", nil, parent, "BackdropTemplate")
     p:SetPoint("TOPLEFT", x, y)
     p:SetSize(w, h)
-    p:SetBackdrop({ bgFile = "Interface\\Buttons\\WHITE8X8", edgeFile = "Interface\\Tooltips\\UI-Tooltip-Border",
-        edgeSize = 12, insets = { left = 3, right = 3, top = 3, bottom = 3 } })
-    p:SetBackdropColor(0.07, 0.06, 0.09, 0.96)
-    p:SetBackdropBorderColor(0.75, 0.6, 0.25)
+    p:SetBackdrop({ bgFile = WHITE, edgeFile = WHITE, edgeSize = 1 })
+    Paint(p, COLOR.panel, COLOR.line)
     return p
 end
 
@@ -70,45 +94,122 @@ local function Icon(parent, x, y, size)
     return t
 end
 
-local function Button(parent, label, x, y, w, onClick)
-    local b = CreateFrame("Button", nil, parent, "UIPanelButtonTemplate")
-    b:SetPoint("TOPLEFT", x, y)
-    b:SetSize(w, 22)
-    b:SetText(label)
+-- an item icon with a border in the item's quality color
+local function ItemIcon(parent, x, y, size)
+    local edge = parent:CreateTexture(nil, "BORDER")
+    edge:SetPoint("TOPLEFT", x - 1, y + 1)
+    edge:SetSize(size + 2, size + 2)
+    local t = Icon(parent, x, y, size)
+    t:SetTexCoord(0.07, 0.93, 0.07, 0.93)
+    function t:Look(icon, quality)
+        self:SetTexture(icon)
+        local q = quality and ITEM_QUALITY_COLORS[quality]
+        if q and q.r then edge:SetColorTexture(q.r, q.g, q.b) else edge:SetColorTexture(unpack(COLOR.violet)) end
+    end
+    return t
+end
+
+-- kind: nil = quiet button, "main" = the one gold button on a page, "tab" = text with a line under it
+local function Button(parent, label, x, y, w, onClick, kind, h)
+    local b = Panel(parent, x, y, w, h or 24, "Button")
+    local t = b:CreateFontString(nil, "OVERLAY", kind == "main" and "GameFontHighlightMedium" or "GameFontHighlight")
+    t:SetPoint("LEFT", 5, 0)
+    t:SetPoint("RIGHT", -5, 0)
+    t:SetWordWrap(false)
+    b:SetFontString(t)
+    local under
+    if kind == "main" then t:SetShadowOffset(0, 0) end
+    if kind == "tab" then
+        under = b:CreateTexture(nil, "ARTWORK")
+        under:SetPoint("BOTTOMLEFT", 4, 0)
+        under:SetSize(w - 8, 2)
+        under:SetColorTexture(unpack(COLOR.gold))
+    end
+    local function look(over)
+        if kind == "main" then
+            Paint(b, over and COLOR.bright or COLOR.gold, COLOR.frame)
+            t:SetTextColor(unpack(COLOR.ink))
+        elseif kind == "tab" then
+            Paint(b, COLOR.none, COLOR.none)
+            t:SetTextColor(unpack((b.on or over) and COLOR.text or COLOR.dim))
+            under:SetShown(b.on and true or false)
+        else
+            Paint(b, b.on and COLOR.on or over and COLOR.over or COLOR.button, (b.on or over) and COLOR.violet or COLOR.line)
+            t:SetTextColor(unpack(COLOR.text))
+        end
+    end
+    function b:SetOn(on) self.on = on look(false) end
+    b:SetScript("OnEnter", function() look(true) end)
+    b:SetScript("OnLeave", function() look(false) end)
     b:SetScript("OnClick", onClick)
+    b:SetText(label)
+    look(false)
     return b
 end
 
-local function Box(parent, x, y, w, letters)
-    local b = CreateFrame("EditBox", nil, parent, "InputBoxTemplate")
-    b:SetPoint("TOPLEFT", x, y)
-    b:SetSize(w, 18)
+-- a small arrow that shows a button opens a menu
+local function Arrow(b)
+    local t = b:CreateTexture(nil, "OVERLAY")
+    t:SetPoint("RIGHT", -4, 0)
+    t:SetSize(12, 12)
+    t:SetTexture("Interface\\ChatFrame\\ChatFrameExpandArrow")
+    t:SetRotation(-math.pi / 2)
+    return b
+end
+
+-- a text field; hint is the grey text shown while it's empty
+local function Box(parent, x, y, w, letters, hint, onChange, h, font)
+    local b = Panel(parent, x, y, w, h or 22, "EditBox")
+    Paint(b, COLOR.field, COLOR.line)
+    b:SetFontObject(font or "GameFontHighlight")
+    b:SetTextInsets(h and 12 or 5, 5, 0, 0)
     b:SetAutoFocus(false)
     b:SetMaxLetters(letters)
+    local grey = b:CreateFontString(nil, "OVERLAY", font or "GameFontHighlight")
+    grey:SetPoint("LEFT", h and 12 or 5, 0)
+    grey:SetTextColor(0.55, 0.52, 0.62)
+    grey:SetText(hint or "")
+    b:SetScript("OnTextChanged", function(self, userInput)
+        grey:SetShown(self:GetText() == "")
+        if onChange then onChange(self, userInput) end
+    end)
     b:SetScript("OnEnterPressed", b.ClearFocus)
+    b:SetScript("OnEscapePressed", b.ClearFocus)
+    b:SetScript("OnEditFocusGained", function()
+        Paint(b, COLOR.field, COLOR.violet)
+        b:HighlightText()
+    end)
+    b:SetScript("OnEditFocusLost", function()
+        Paint(b, COLOR.field, COLOR.line)
+        Refresh()
+    end)
     return b
 end
 
 local function MoneyInput(parent, x, y, onChange)
     local m = CreateFrame("Frame", nil, parent)
     m:SetPoint("TOPLEFT", x, y)
-    m:SetSize(150, 18)
-    local boxes = { Box(m, 0, 0, 40, 6), Box(m, 62, 0, 22, 2), Box(m, 108, 0, 22, 2) }
-    local coins = { "Gold", "Silver", "Copper" }
-    for i, b in ipairs(boxes) do
-        Text(m, ({ 42, 86, 132 })[i], -3, "|TInterface\\MoneyFrame\\UI-" .. coins[i] .. "Icon:12|t")
+    m:SetSize(152, 20)
+    local boxes = {}
+    local function changed(_, userInput)
+        if not userInput then return end
+        local g, s, c = boxes[1]:GetText(), boxes[2]:GetText(), boxes[3]:GetText()
+        if g .. s .. c == "" then onChange(nil)
+        else onChange((tonumber(g) or 0) * 10000 + (tonumber(s) or 0) * 100 + (tonumber(c) or 0)) end
+    end
+    for i, p in ipairs({ { 0, 48, 6, "Gold" }, { 66, 26, 2, "Silver" }, { 110, 26, 2, "Copper" } }) do
+        local b = Box(m, p[1], 0, p[2], p[3], nil, changed)
+        b:SetSize(p[2], 20)
         b:SetNumeric(true)
-        b:SetScript("OnTextChanged", function(_, userInput)
-            if not userInput then return end
-            local g, s, c = boxes[1]:GetText(), boxes[2]:GetText(), boxes[3]:GetText()
-            if g .. s .. c == "" then onChange(nil)
-            else onChange((tonumber(g) or 0) * 10000 + (tonumber(s) or 0) * 100 + (tonumber(c) or 0)) end
-        end)
+        b:SetScript("OnTabPressed", function() boxes[i % 3 + 1]:SetFocus() end)
+        Icon(m, p[1] + p[2] + 2, -4, 12):SetTexture("Interface\\MoneyFrame\\UI-" .. p[4] .. "Icon")
+        boxes[i] = b
     end
     function m:Set(v)
         local parts = v and { math.floor(v / 10000), math.floor(v / 100) % 100, v % 100 }
         for i, b in ipairs(boxes) do
-            b:SetText(parts and tostring(parts[i]) or "")
+            -- leave empty coins blank, so typing never adds to a leftover 0
+            b:SetText(parts and (parts[i] > 0 or (v == 0 and i == 1)) and tostring(parts[i]) or "")
             b:SetCursorPosition(0)
         end
     end
@@ -130,8 +231,54 @@ end
 
 local PREFIX, CHANNEL = "CraftMkt", "CraftMarketNet"
 local found, queue, asked, token = {}, {}, {}, tostring(math.random(100000, 999999))
-local profFilter, slotFilter
+local spots, lastAsk = {}, nil -- map spots crafters shared; the last search we sent
+local profFilter, slotFilter, zoneFilter, maxPrice
+local withMats = false -- which price to compare: false = buyer brings mats, true = mats included
 local guildOnly = false
+
+-- how long a crafter usually takes; only the number is sent, so keep the order
+local TURN = { "Right away", "Within 10 min", "Within 30 min", "Within an hour", "Later today" }
+
+-- money without the empty coins, for the narrow result cards
+local function Short(c)
+    if not c then return "|cff808080not offered|r" end
+    local out = ""
+    for _, p in ipairs({ { math.floor(c / 10000), "Gold" }, { math.floor(c / 100) % 100, "Silver" }, { c % 100, "Copper" } }) do
+        if p[1] > 0 then out = out .. p[1] .. "|TInterface\\MoneyFrame\\UI-" .. p[2] .. "Icon:0|t " end
+    end
+    return out ~= "" and out or "Free"
+end
+
+local function Priced(id)
+    local r, f = me.recipes[id], me.fees[id]
+    return r and f and (f.own or WithMats(r, f, me.markup or 0)) and true or false
+end
+
+-- professions on your map pin: your choice, or the ones you have priced crafts in
+local function OnMap(prof)
+    local choice = me.mapProfs[prof]
+    if choice ~= nil then return choice end
+    for id in pairs(me.fees) do
+        if Priced(id) and me.recipes[id].prof == prof then return true end
+    end
+    return false
+end
+
+local function MyProfs()
+    local seen, list = {}, {}
+    for _, r in pairs(me.recipes) do
+        if not seen[r.prof] then seen[r.prof] = true list[#list + 1] = r.prof end
+    end
+    table.sort(list)
+    return list
+end
+
+-- does a craft match what was typed? checks the recipe name and the item name
+local function Matches(r, text)
+    if text == "" or r.name:lower():find(text, 1, true) then return true end
+    local item = r.item and C_Item.GetItemInfo(r.item)
+    return item and item:lower():find(text, 1, true) and true or false
+end
 
 -- cheapest auction price for one item: Auctionator if installed, else what you last saw at the auction house
 local function AHPrice(item)
@@ -182,18 +329,23 @@ end
 local function Crafters()
     local people = {}
     local function add(who, prof, map, x, y)
-        if not (map and x and y) then return end
+        if not (map and x and y) or map == 0 then return end
         local c = people[who] or { who = who, profs = {}, map = map, x = x, y = y }
         c.profs[prof] = true
         people[who] = c
     end
     for _, l in pairs(found) do add(l.who, l.r.prof, l.map, l.x, l.y) end
+    for who, s in pairs(spots) do
+        for _, prof in ipairs(s.profs) do add(who, prof, s.map, s.x, s.y) end
+    end
     -- your own pin, so you can see what others would see
     if me and me.available ~= false and me.shareSpot ~= false then
         local map = C_Map.GetBestMapForUnit("player")
         local pos = map and C_Map.GetPlayerMapPosition(map, "player")
         if pos then
-            for _, r in pairs(me.recipes) do add("You", r.prof, map, pos.x, pos.y) end
+            for _, prof in ipairs(MyProfs()) do
+                if OnMap(prof) then add("You", prof, map, pos.x, pos.y) end
+            end
         end
     end
     return people
@@ -220,11 +372,10 @@ function UpdatePins()
     if not CraftMarketDB or not WorldMapFrame or not WorldMapFrame:IsShown() then return end
     local enabled = CraftMarketDB.mapPins ~= false
     if not mapButton then
-        mapButton = CreateFrame("Button", nil, WorldMapFrame.ScrollContainer, "UIPanelButtonTemplate")
-        mapButton:SetSize(210, 22)
+        mapButton = Arrow(Button(WorldMapFrame.ScrollContainer, "", 0, 0, 220, MapMenu))
+        mapButton:ClearAllPoints()
         mapButton:SetPoint("BOTTOMLEFT", 8, 8)
         mapButton:SetFrameLevel(3000)
-        mapButton:SetScript("OnClick", MapMenu)
     end
     mapButton:SetShown(enabled)
     if not enabled then return end
@@ -239,6 +390,8 @@ function UpdatePins()
                 local g = groups[cell] or { x = x, y = y, lines = {} }
                 local profs = {}
                 for prof in pairs(c.profs) do profs[#profs + 1] = prof end
+                table.sort(profs)
+                g.fav = g.fav or CraftMarketDB.favs[who]
                 g.lines[#g.lines + 1] = who .. " - " .. table.concat(profs, ", ")
                 groups[cell] = g
             end
@@ -250,12 +403,25 @@ function UpdatePins()
         local p = pins[n]
         if not p then
             p = CreateFrame("Frame", nil, canvas)
-            p:SetSize(20, 20)
+            p:SetSize(24, 24)
             p:SetFrameLevel(2500)
             p:EnableMouse(true)
-            local t = p:CreateTexture(nil, "OVERLAY")
+            -- soft glow behind the icon that slowly fades in and out
+            p.glow = p:CreateTexture(nil, "BACKGROUND")
+            p.glow:SetPoint("CENTER")
+            p.glow:SetTexture(GLOW)
+            p.glow:SetBlendMode("ADD")
+            local pulse = p.glow:CreateAnimationGroup()
+            pulse:SetLooping("BOUNCE")
+            local fade = pulse:CreateAnimation("Alpha")
+            fade:SetFromAlpha(1)
+            fade:SetToAlpha(0.35)
+            fade:SetDuration(1.1)
+            fade:SetSmoothing("IN_OUT")
+            pulse:Play()
+            local t = p:CreateTexture(nil, "ARTWORK")
             t:SetAllPoints()
-            t:SetTexture("Interface\\Icons\\Trade_BlackSmithing")
+            t:SetTexture(LOGO)
             p.count = p:CreateFontString(nil, "OVERLAY", "NumberFontNormal")
             p.count:SetPoint("BOTTOMRIGHT", 3, -3)
             p:SetScript("OnEnter", function(self)
@@ -270,6 +436,10 @@ function UpdatePins()
         end
         local scale = 1 / canvas:GetScale()
         p.lines = g.lines
+        p.glow:SetShown(CraftMarketDB.glow ~= false)
+        -- favourites glow bigger and brighter
+        if g.fav then p.glow:SetSize(64, 64) p.glow:SetVertexColor(1, 0.95, 0.55)
+        else p.glow:SetSize(48, 48) p.glow:SetVertexColor(1, 0.65, 0.1) end
         p.count:SetText(#g.lines > 1 and #g.lines or "")
         p:SetScale(scale)
         p:ClearAllPoints()
@@ -286,46 +456,125 @@ local function Where()
     return map, string.format("%.3f", pos.x), string.format("%.3f", pos.y)
 end
 
+-- the scan buttons double as a progress bar. The game never says how many items there are,
+-- so the percentage compares with your last full scan; the first scan only counts items.
+local scan = { count = 0, buttons = {} }
+
+local function DrawScan()
+    local total = CraftMarketDB.scanSize
+    local part = scanner and total and total > 0 and math.min(scan.count / total, 0.99)
+    for _, b in ipairs(scan.buttons) do
+        b.fill:SetShown(scanner ~= nil)
+        b.fill:SetWidth(math.max(b.room * (part or 1), 1))
+        if scanner and not part then b.pulse:Play() else b.pulse:Stop() end
+        if part then b:SetText("Scanning: " .. math.floor(part * 100) .. "%")
+        elseif scanner then b:SetText("Scanning: " .. scan.count .. " items")
+        else b:SetText(scan.note or "Scan auction house") end
+    end
+end
+
+local function EndScan(note, message)
+    scanner:Cancel()
+    scanner = nil
+    scan.note = note
+    print("CraftMarket: " .. message)
+    DrawScan()
+    Refresh()
+    C_Timer.After(5, function() scan.note = nil DrawScan() end)
+end
+
 local function ScanAH()
+    if scanner then EndScan("Scan stopped", "scan stopped. The prices found so far are saved.") return end
     if not ahOpen then print("CraftMarket: open the auction house first.") return end
-    if scanner then print("CraftMarket: already scanning.") return end
-    C_AuctionHouse.SendBrowseQuery({ searchString = "", sorts = {}, filters = {}, itemClassFilters = {} })
+    scan.count, scan.note = 0, nil
     print("CraftMarket: scanning. Keep the auction house open.")
     local waited = 0
-    scanner = C_Timer.NewTicker(1, function(self)
+    scanner = C_Timer.NewTicker(1, function()
         waited = waited + 1
-        if not ahOpen or waited > 600 then
-            print("CraftMarket: scan stopped early.")
+        if not ahOpen then EndScan("Scan stopped", "scan stopped because the auction house was closed.")
+        elseif waited > 600 then EndScan("Scan stopped", "scan stopped, it was taking too long.")
         elseif waited > 2 and C_AuctionHouse.HasFullBrowseResults() then
-            print("CraftMarket: scan finished.")
-        else
-            if waited > 2 and C_AuctionHouse.IsThrottledMessageSystemReady() then C_AuctionHouse.RequestMoreBrowseResults() end
-            return
+            if scan.count > 0 then CraftMarketDB.scanSize = scan.count end
+            EndScan("Scan finished", "scan finished, " .. scan.count .. " items checked.")
+        elseif waited > 2 and C_AuctionHouse.IsThrottledMessageSystemReady() then
+            C_AuctionHouse.RequestMoreBrowseResults()
         end
-        self:Cancel()
-        scanner = nil
     end)
+    DrawScan()
+    -- ask last, so the first batch of items is counted too
+    C_AuctionHouse.SendBrowseQuery({ searchString = "", sorts = {}, filters = {}, itemClassFilters = {} })
 end
 
+local function ScanButton(parent, x, y, w, h)
+    local b = Button(parent, "", x, y, w, ScanAH, nil, h)
+    b.room = w - 2
+    b.fill = b:CreateTexture(nil, "ARTWORK")
+    b.fill:SetPoint("TOPLEFT", 1, -1)
+    b.fill:SetSize(b.room, (h or 24) - 2)
+    b.fill:SetColorTexture(0.46, 0.28, 0.66)
+    b.pulse = b.fill:CreateAnimationGroup()
+    b.pulse:SetLooping("BOUNCE")
+    local fade = b.pulse:CreateAnimation("Alpha")
+    fade:SetFromAlpha(1)
+    fade:SetToAlpha(0.3)
+    fade:SetDuration(0.8)
+    b:HookScript("OnEnter", function(self)
+        GameTooltip:SetOwner(self, "ANCHOR_TOP")
+        GameTooltip:AddLine(scanner and "Click to stop the scan" or "Reads current prices while the auction house is open", 1, 1, 1)
+        GameTooltip:Show()
+    end)
+    b:HookScript("OnLeave", function() GameTooltip:Hide() end)
+    scan.buttons[#scan.buttons + 1] = b
+    DrawScan()
+    return b
+end
 local function Send(msg, kind, target) C_ChatInfo.SendAddonMessage(PREFIX, msg, kind, target) end
 
-function FindCrafters()
+-- ask crafters for one craft, or for everything when text is empty
+function FindCrafters(text)
+    text = strtrim(((text or ""):gsub("[~|]", " "))):lower()
+    local focus = GetCurrentKeyBoardFocus()
+    if focus then focus:ClearFocus() end
+    local since = lastAsk and GetTime() - lastAsk.time or 99
+    if since < 2 or (since < 15 and lastAsk.text == text) then
+        print("CraftMarket: already asking, give it a few seconds.")
+        return
+    end
+    lastAsk = { text = text, time = GetTime() }
     wipe(found)
+    wipe(spots)
     UpdatePins()
+    local msg = "Q~" .. token .. "~" .. text
     local id = GetChannelName(CHANNEL)
-    if id and id > 0 then Send("Q~" .. token, "CHANNEL", id) end
-    if IsInGuild() then Send("Q~" .. token, "GUILD") end
-    print("CraftMarket: asking for available crafters...")
+    if id and id > 0 then Send(msg, "CHANNEL", id) end
+    if IsInGuild() then Send(msg, "GUILD") end
+    print(text == "" and "CraftMarket: asking for available crafters..." or "CraftMarket: asking who can craft \"" .. text .. "\"...")
+    Refresh()
+    -- redraw once the wait is over, so an empty list can say nobody answered
+    C_Timer.After(15.5, function() if not GetCurrentKeyBoardFocus() then Refresh() end end)
 end
 
-local function Answer(to)
-    if me.available == false or (asked[to] and GetTime() - asked[to] < 15) then return end
-    asked[to] = GetTime()
+local function Answer(to, from, text)
+    if me.available == false then return end
+    -- the same question arrives twice from guild members (channel and guild), so answer it once
+    local last = asked[to]
+    if last and last.from == from and last.text == text and GetTime() - last.time < 10 then return end
+    asked[to] = { from = from, text = text, time = GetTime() }
+    -- a new search replaces whatever we were still sending them
+    for i = #queue, 1, -1 do
+        if queue[i][1] == to then table.remove(queue, i) end
+    end
+    local zone, turn = GetZoneText(), TURN[me.turn or 0] and me.turn or 0
+    local map, x, y = Where()
+    local any = false
     for id, f in pairs(me.fees) do
         local r = me.recipes[id]
-        if r and (f.own or WithMats(r, f, me.markup or 0)) then
-            queue[#queue + 1] = { to, table.concat({ "L", id, r.name, r.prof, GetZoneText(), r.item or 0, r.icon or 0,
-                f.own or -1, f.incl or -1, f.mode == "item" and 1 or 0, me.markup or 0, GetGuildInfo("player") or "", Where() }, "~") }
+        if Priced(id) and Matches(r, text) then
+            any = true
+            local show = OnMap(r.prof)
+            queue[#queue + 1] = { to, table.concat({ "L", id, r.name, r.prof, zone, r.item or 0, r.icon or 0,
+                f.own or -1, f.incl or -1, f.mode == "item" and 1 or 0, me.markup or 0, GetGuildInfo("player") or "",
+                show and map or 0, show and x or 0, show and y or 0, turn }, "~") }
             local mats = {}
             for _, m in ipairs(r.mats or {}) do
                 mats[#mats + 1] = m.item .. ":" .. m.qty .. ":" .. (f.mats and f.mats[m.item] or -1)
@@ -333,19 +582,35 @@ local function Answer(to)
             queue[#queue + 1] = { to, "M~" .. id .. "~" .. table.concat(mats, ",") }
         end
     end
+    -- your map pin, with only the professions you chose to show
+    if map ~= 0 and (any or text == "") then
+        local profs = {}
+        for _, prof in ipairs(MyProfs()) do
+            if OnMap(prof) then profs[#profs + 1] = prof end
+        end
+        if #profs > 0 then queue[#queue + 1] = { to, table.concat({ "P", map, x, y, table.concat(profs, ",") }, "~") } end
+    end
 end
 
 local function Receive(msg, sender)
     local part = { strsplit("~", (msg:gsub("|", ""))) }
     if part[1] == "Q" then
-        if part[2] ~= token then Answer(sender) end
+        if part[2] ~= token then Answer(sender, part[2], part[3] or "") end
+        return
+    end
+    if part[1] == "P" then
+        local map, x, y = tonumber(part[2]), tonumber(part[3]), tonumber(part[4])
+        if map and x and y then
+            spots[sender] = { map = map, x = x, y = y, profs = { strsplit(",", part[5] or "") } }
+            UpdatePins()
+        end
         return
     end
     local key = sender .. "#" .. (part[2] or "")
     local function money(v) v = tonumber(v) return v and v >= 0 and v or nil end
     if part[1] == "L" and #part >= 11 then
         local item = tonumber(part[6])
-        found[key] = { who = sender, guild = part[12], map = tonumber(part[13]), x = tonumber(part[14]), y = tonumber(part[15]), zone = part[5], markup = tonumber(part[11]) or 0,
+        found[key] = { who = sender, guild = part[12], map = tonumber(part[13]), x = tonumber(part[14]), y = tonumber(part[15]), zone = part[5], markup = tonumber(part[11]) or 0, turn = tonumber(part[16]),
             r = { name = part[3], prof = part[4], item = item ~= 0 and item or nil, icon = tonumber(part[7]), mats = {} },
             f = { own = money(part[8]), incl = money(part[9]), mode = part[10] == "1" and "item" or nil, mats = {} } }
     elseif part[1] == "M" and found[key] then
@@ -358,12 +623,23 @@ local function Receive(msg, sender)
     if not GetCurrentKeyBoardFocus() then Refresh() end
 end
 
+-- the price being compared: with your own mats, or with mats included
+local function PriceOf(l)
+    if withMats then return (WithMats(l.r, l.f, l.markup)) end
+    return l.f.own
+end
+
+local function Location(l)
+    if not (l.map and l.x and l.y) or l.map == 0 then return l.zone end
+    return string.format("%s (%d, %d)", l.zone, math.floor(l.x * 100 + 0.5), math.floor(l.y * 100 + 0.5))
+end
+
 local function Listings()
     local all, out, zone = {}, {}, GetZoneText()
     for id, f in pairs(me.fees) do
         local r = me.recipes[id]
         if r and Wanted(r) then
-            all[#all + 1] = { key = "me#" .. id, who = me.available ~= false and "You (available)" or "You (hidden)", zone = zone, r = r, f = f, markup = me.markup or 0 }
+            all[#all + 1] = { key = "me#" .. id, who = me.available ~= false and "You" or "You (shop closed)", zone = zone, r = r, f = f, markup = me.markup or 0, turn = me.turn }
         end
     end
     for key, l in pairs(found) do
@@ -371,10 +647,10 @@ local function Listings()
         all[#all + 1] = l
     end
     for _, l in ipairs(all) do
-        local name = ItemLook(l.r.item, l.r.name, l.r.icon)
-        local mine = GetGuildInfo("player")
-        if (not favOnly or CraftMarketDB.favs[l.who]) and (not guildOnly or (mine and l.guild == mine)) and (l.f.own or WithMats(l.r, l.f, l.markup)) and name:lower():find(filter, 1, true)
-            and (not profFilter or l.r.prof == profFilter) and (not slotFilter or Category(l.r) == slotFilter) then
+        local mine, price = GetGuildInfo("player"), PriceOf(l)
+        if (not favOnly or CraftMarketDB.favs[l.who]) and (not guildOnly or (mine and l.guild == mine)) and (l.f.own or WithMats(l.r, l.f, l.markup)) and Matches(l.r, filter)
+            and (not profFilter or l.r.prof == profFilter) and (not slotFilter or Category(l.r) == slotFilter)
+            and (not zoneFilter or l.zone == zoneFilter) and (not maxPrice or (price and price <= maxPrice)) then
             out[#out + 1] = l
         end
     end
@@ -382,72 +658,86 @@ local function Listings()
         if nearest and (a.zone == zone) ~= (b.zone == zone) then return a.zone == zone end
         local fa, fb = CraftMarketDB.favs[a.who], CraftMarketDB.favs[b.who]
         if fa ~= fb then return fa == true end
-        local x, y = a.f.own or math.huge, b.f.own or math.huge
+        local x, y = PriceOf(a) or math.huge, PriceOf(b) or math.huge
         if x ~= y then return x < y end
         return a.key < b.key
     end)
     return out, all
 end
 
-local function List(page)
+-- a scrolling list of cards
+local function List(page, y, h, step)
     local scroll = CreateFrame("ScrollFrame", nil, page, "UIPanelScrollFrameTemplate")
-    scroll:SetPoint("TOPLEFT", 14, -96)
-    scroll:SetPoint("BOTTOMRIGHT", page, "BOTTOMLEFT", 292, 34)
+    scroll:SetPoint("TOPLEFT", 16, y)
+    scroll:SetSize(390, h)
+    scroll.scrollBarHideable = true
     local content = CreateFrame("Frame", nil, scroll)
-    content:SetSize(276, 1)
+    content:SetSize(390, 1)
     scroll:SetScrollChild(content)
     content.cards = {}
+    content.step = step
     return content
 end
 
 local function Fill(content, list, key)
+    local h = content.step - 6
     for i, e in ipairs(list) do
         local card = content.cards[i]
         if not card then
-            card = Panel(content, 0, -(i - 1) * 46, 276, 44, "Button")
-            card.icon = Icon(card, 7, -7, 30)
-            card.title = Text(card, 44, -8, "", "GameFontNormalSmall", 224)
-            card.sub = Text(card, 44, -25, "", nil, 224)
+            card = Panel(content, 0, -(i - 1) * content.step, 390, h, "Button")
+            card.icon = ItemIcon(card, 10, -(h - 34) / 2, 34)
+            card.title = Text(card, 56, -8, "", nil, 188)
+            card.sub = Text(card, 56, -25, "", nil, 188, COLOR.dim)
+            card.turn = Text(card, 56, -41, "", nil, 188, COLOR.dim)
+            card.price = RightText(card, 10, h > 50 and -13 or -7, "GameFontHighlightMedium", 132, COLOR.gold)
+            card.alt = RightText(card, 10, h > 50 and -35 or -27, "GameFontHighlightSmall", 132, COLOR.dim)
+            local function look(over)
+                local on = card.key == selected[card.view]
+                Paint(card, on and COLOR.on or over and COLOR.over or COLOR.panel, (on or over) and COLOR.violet or COLOR.line)
+            end
+            card.look = look
             card:SetScript("OnClick", function(self)
                 local focus = GetCurrentKeyBoardFocus()
                 if focus then focus:ClearFocus() end
-                selected[view] = self.key
+                selected[view], content.picked = self.key, self.key
                 Refresh()
             end)
-            card:SetScript("OnEnter", function(self) Tip(self, self.item, self.spell) end)
-            card:SetScript("OnLeave", function() GameTooltip:Hide() end)
+            card:SetScript("OnEnter", function(self) look(true) Tip(self, self.item, self.spell, "ANCHOR_LEFT") end)
+            card:SetScript("OnLeave", function() look(false) GameTooltip:Hide() end)
             content.cards[i] = card
         end
-        card.key, card.item, card.spell = e.key, e.item, e.spell
+        card.key, card.item, card.spell, card.view = e.key, e.item, e.spell, key
         card.title:SetText(e.title)
-        card.icon:SetTexture(e.icon)
+        card.icon:Look(e.icon, e.quality)
         card.sub:SetText(e.sub)
-        if e.key == selected[key] then card:SetBackdropColor(0.28, 0.2, 0.06, 1)
-        else card:SetBackdropColor(0.07, 0.06, 0.09, 0.96) end
+        card.turn:SetText(e.turn or "")
+        card.price:SetText(e.price or "")
+        card.alt:SetText(e.alt or "")
+        card.look(false)
         card:Show()
     end
     for i = #list + 1, #content.cards do content.cards[i]:Hide() end
-    content:SetHeight(math.max(#list * 46, 1))
+    content:SetHeight(math.max(#list * content.step, 1))
 end
 
-local function Detail(page, editable)
-    local d = Panel(page, 318, -62, 388, 384)
-    d.icon = Icon(d, 12, -12, 40)
-    d.title = Text(d, 60, -15, "", "GameFontNormal", 315)
-    d.sub = Text(d, 60, -35, "", nil, 315)
-    d.ownLabel = Text(d, 12, -64, "You supply mats - fee:")
-    d.inclLabel = Text(d, 12, -90, "Crafter supplies mats:")
-    d.header = Text(d, 12, -120, "Required materials", "GameFontNormalSmall")
-    d.total = Text(d, 12, -352, "", "GameFontNormalSmall", 365)
-    d.ah = Text(d, 12, -332, "", nil, 365)
+-- the panel on the right; matsY is where its list of materials starts
+local function Detail(page, y, h, matsY)
+    local d = Panel(page, 440, y, 364, h)
+    d.icon = ItemIcon(d, 14, -14, 40)
+    d.title = Text(d, 66, -14, "", "GameFontHighlightMedium", 284)
+    d.sub = Text(d, 66, -34, "", nil, 284, COLOR.dim)
+    d.header = Text(d, 14, matsY, "", nil, 170)
+    d.priceHead = RightText(d, 70, matsY, "GameFontHighlightSmall", 110, COLOR.dim)
+    d.matsY = matsY - 18
+    d.total = Text(d, 14, matsY - 188, "", nil, 336)
+    d.ah = Text(d, 14, matsY - 204, "", "GameFontHighlightSmall", 336, COLOR.dim)
     d.rows = {}
     local hover = CreateFrame("Frame", nil, d)
     hover:SetPoint("TOPLEFT", 12, -12)
-    hover:SetSize(360, 40)
+    hover:SetSize(340, 44)
     hover:EnableMouse(true)
     hover:SetScript("OnEnter", function(self) Tip(self, d.item, d.spell) end)
     hover:SetScript("OnLeave", function() GameTooltip:Hide() end)
-    if editable then d.suggest = Text(d, 12, -367, "", nil, 365) end
     return d
 end
 
@@ -455,42 +745,52 @@ local function MatRow(d, i)
     local row = d.rows[i]
     if row then return row end
     row = CreateFrame("Frame", nil, d)
-    row:SetPoint("TOPLEFT", 12, -136 - (i - 1) * 23)
-    row:SetSize(365, 22)
-    row.icon = Icon(row, 0, -2, 18)
-    row.name = Text(row, 24, -5, "", nil, 160)
-    row.price = Text(row, 195, -5, "", nil, 170)
+    row:SetSize(336, 20)
+    row.icon = ItemIcon(row, 1, -1, 16)
+    row.name = Text(row, 24, -4, "", nil, 150)
+    row.price = RightText(row, 56, -4, nil, 104)
+    row.have = RightText(row, 0, -4, nil, 52)
     row:EnableMouse(true)
     row:SetScript("OnEnter", function(self)
         GameTooltip:SetOwner(self, "ANCHOR_LEFT")
         local price, source = AHPrice(self.item)
-        GameTooltip:AddLine("Auction price each")
-        GameTooltip:AddLine(price and (Money(price) .. "(" .. source .. ")") or "Unknown - search it at the auction house", 1, 1, 1)
+        GameTooltip:AddLine((C_Item.GetItemInfo(self.item)) or "Loading...")
+        GameTooltip:AddLine("Auction price each: " .. (price and (Money(price) .. "(" .. source .. ")") or "unknown, search it at the auction house"), 1, 1, 1)
         GameTooltip:Show()
     end)
     row:SetScript("OnLeave", function() GameTooltip:Hide() end)
-    if d.save then
-        row.input = MoneyInput(row, 200, -2, function(v) d.save(row.item, v) end)
-    end
+    if d.save then row.input = MoneyInput(row, 184, 0, function(v) d.save(row.item, v) end) end
     d.rows[i] = row
     return row
 end
 
+-- how many you have of what you need: always with numbers, not only a color
+local function Have(item, need)
+    local have = C_Item.GetItemCount(item)
+    return (have >= need and "|cff8fd18b" or "|cfff09a8c") .. math.min(have, need) .. " / " .. need .. "|r", have
+end
+
 local function DrawMats(d, r, f, editing, showPrices)
     local mats = r.mats or {}
+    local step = math.min(21, math.floor(168 / math.max(#mats, 1)))
+    local sum, known = 0, 0
     for i = 1, math.max(#mats, #d.rows) do
         local m = mats[i]
         if m then
             local row = MatRow(d, i)
             row.item = m.item
-            local name, icon = ItemLook(m.item)
-            row.icon:SetTexture(icon)
+            row:ClearAllPoints()
+            row:SetPoint("TOPLEFT", 14, d.matsY - (i - 1) * step)
+            local name, icon, quality = ItemLook(m.item)
+            row.icon:Look(icon, quality)
             row.name:SetText(m.qty .. " x " .. name)
             local price = f.mats and f.mats[m.item]
             local each = AHPrice(m.item)
+            if each then sum, known = sum + each * m.qty, known + 1 end
             if editing then row.price:SetText("")
-            elseif showPrices then row.price:SetText(Money(price))
-            else row.price:SetText(each and "AH: " .. Money(each * m.qty) or "AH: unknown") end
+            elseif showPrices then row.price:SetText(Short(price))
+            else row.price:SetText(each and Short(each * m.qty) or "|cff808080-|r") end
+            row.have:SetText(d.save and "" or (Have(m.item, m.qty)))
             if row.input then
                 row.input:SetShown(editing)
                 row.input:Set(price)
@@ -500,28 +800,24 @@ local function DrawMats(d, r, f, editing, showPrices)
             d.rows[i]:Hide()
         end
     end
-    local sum, known = 0, 0
-    for _, m in ipairs(mats) do
-        local each = AHPrice(m.item)
-        if each then sum, known = sum + each * m.qty, known + 1 end
-    end
-    d.ah:SetText(known > 0 and "Auction value: " .. Money(sum) .. "(" .. known .. " of " .. #mats .. " priced)" or "")
-    d.header:SetText(#mats > 0 and "Required materials" .. (editing and " (your price for the full amount)" or "")
-        or "No materials read yet - open the profession window.")
+    d.ah:SetText(known > 0 and "Materials at auction prices: " .. Short(sum) .. (known < #mats and "(" .. known .. " of " .. #mats .. " known)" or "") or "")
+    if #mats == 0 then d.header:SetText("|cffb8afc6Materials not known yet|r")
+    else d.header:SetText(d.save and "Materials" or "You need") end
+    d.priceHead:SetText(#mats == 0 and "" or editing and "Your price for all" or showPrices and "Crafter's price" or "Auction price")
 end
 
 local function TotalLine(r, f, markup)
+    if f.mode ~= "item" then return "" end
     local total, sum = WithMats(r, f, markup)
-    if f.mode ~= "item" then return "Single price set by the crafter" end
     if not total then return "Price every material to offer this" end
-    return Money(sum) .. "mats + " .. markup .. "% = " .. Money(total)
+    return "Materials " .. Short(sum) .. "+ " .. markup .. "% = |cfff3c95b" .. Short(total) .. "|r"
 end
 
 -- suggest just under the cheapest auction listing; your-mats fee is what's left after materials
 local function Suggestion(r)
     if not r.item then return "" end
     local price = AHPrice(r.item)
-    if not price then return "No auction price for this item yet - search for it." end
+    if not price then return "Tip: scan the auction house to get suggested prices." end
     local mine = math.floor(price * 0.95 / 100) * 100
     local mats = 0
     for _, m in ipairs(r.mats or {}) do
@@ -529,86 +825,187 @@ local function Suggestion(r)
         if not each then mats = nil break end
         mats = mats + each * m.qty
     end
-    if not mats or #(r.mats or {}) == 0 then return "Suggested with your mats: " .. Money(mine) end
-    if mine <= mats then return "Item is listed below material value - no suggestion." end
-    return "Suggest: my mats " .. Money(mine) .. "| their mats " .. Money(mine - mats)
+    if not mats or #(r.mats or {}) == 0 then return "Suggested price with your mats: " .. Short(mine) end
+    if mine <= mats then return "Sells for less than its materials, so no suggestion." end
+    return "Suggested: fee " .. Short(mine - mats) .. "or with mats " .. Short(mine)
+end
+
+local function PricedCount()
+    local n = 0
+    for id in pairs(me.fees) do if Priced(id) then n = n + 1 end end
+    return n
 end
 
 local function DrawCrafter()
-    local cards = {}
+    local c, cards = window.crafter, {}
+    local n, open = PricedCount(), me.available ~= false
+    -- new crafters see three steps; after that, whether the shop is open
+    c.status:SetShown(n > 0)
+    c.about:SetShown(n > 0)
+    c.status:SetText(open and "|cff8fd18bYou're open for business|r" or "|cfff09a8cYour shop is closed|r")
+    c.about:SetText(open and "Buyers can find your " .. n .. (n == 1 and " priced craft" or " priced crafts") .. " while you're online."
+        or "Nobody can see your crafts or your map pin.")
+    c.open:SetText(open and "Close shop" or "Open shop")
+    local done = { next(me.recipes) ~= nil, n > 0, open }
+    for i, step in ipairs(c.steps) do
+        step:SetShown(n == 0)
+        step:SetText((done[i] and "|TInterface\\RaidFrame\\ReadyCheck-Ready:14|t " or i .. ". ") .. step.label)
+        step:SetTextColor(unpack(done[i] and COLOR.dim or COLOR.text))
+    end
     for _, e in ipairs(Recipes()) do
-        local r = me.recipes[e.id]
-        local title, icon = ItemLook(r.item, r.name, r.icon)
-        local f = me.fees[e.id]
-        local listed = f and (f.own or WithMats(r, f, me.markup or 0))
-        cards[#cards + 1] = { key = e.id, title = title, icon = icon, item = r.item, spell = e.id,
-            sub = listed and "|cff40ff40Priced|r" or "|cff808080Not priced|r" }
+        local r, f = me.recipes[e.id], me.fees[e.id]
+        local title, icon, quality = ItemLook(r.item, r.name, r.icon)
+        local priced = Priced(e.id)
+        local incl = priced and WithMats(r, f, me.markup or 0)
+        cards[#cards + 1] = { key = e.id, title = title, icon = icon, quality = quality, item = r.item, spell = e.id, sub = r.prof,
+            price = priced and Short(f.own or incl) or "|cff808080Not priced|r",
+            alt = priced and (f.own and (incl and "Incl. mats: " .. Short(incl) or "fee only") or "mats included") or "" }
     end
     if not me.recipes[selected.crafter] then selected.crafter = cards[1] and cards[1].key end
-    Fill(window.crafter.list, cards, "crafter")
-    window.empty:SetShown(#cards == 0)
-    local d, id = window.crafter.detail, selected.crafter
+    Fill(c.list, cards, "crafter")
+    c.empty:SetShown(#cards == 0)
+    c.empty:SetText(next(me.recipes) and "None of your recipes are on the short list.\nClick 'All recipes: off' above to see everything you can make."
+        or "Open your profession window once.\nCraftMarket reads your recipes for you.")
+    local d, id = c.detail, selected.crafter
     d:SetShown(id ~= nil)
     if not id then return end
     local r, f = me.recipes[id], me.fees[id] or {}
-    local title, icon = ItemLook(r.item, r.name, r.icon)
+    local title, icon, quality = ItemLook(r.item, r.name, r.icon)
     d.title:SetText(title)
-    d.icon:SetTexture(icon)
+    d.icon:Look(icon, quality)
     d.sub:SetText(r.prof)
     d.item, d.spell = r.item, id
     d.suggest:SetText(Suggestion(r))
     d.own:Set(f.own)
     local item = f.mode == "item"
-    d.mode:SetText(item and "Itemised" or "One price")
+    d.single:SetOn(not item)
+    d.each:SetOn(item)
     d.one:SetShown(not item)
     d.one:Set(f.incl)
-    d.markLabel:SetShown(item)
     d.markup:SetShown(item)
     d.markup:SetText(tostring(me.markup or 0))
     d.markup:SetCursorPosition(0)
+    d.priceLabel:SetText(item and "Markup % (all your crafts)" or "Price with mats")
     DrawMats(d, r, f, item, false)
     d.total:SetText(TotalLine(r, f, me.markup or 0))
 end
 
+local function Name(who) return Ambiguate and Ambiguate(who, "none") or who end
+
+local function DrawEmpty(e)
+    local filtered = profFilter or slotFilter or zoneFilter or maxPrice or favOnly or guildOnly
+    local title, line, action
+    if not lastAsk then
+        title, line, action = "What do you need crafted?", "Type it above and press Enter, or look at everything crafters offer right now.", "Browse all crafts"
+    elseif not filter:find(lastAsk.text, 1, true) then
+        title, line = "Ready to search", "Press Enter to ask crafters about this."
+    elseif GetTime() - lastAsk.time < 15 then
+        title, line = "Asking crafters...", "Answers usually arrive within a few seconds."
+    elseif filtered then
+        title, line, action = "Nobody online matches this right now", "Your filters may be hiding some crafters.", "Clear filters"
+    else
+        title, line, action = "Nobody online matches this right now", "Try a shorter word, or come back a little later.", "Browse all crafts"
+    end
+    e.title:SetText(title)
+    e.line:SetText(line)
+    e.action:SetShown(action ~= nil)
+    e.action:SetText(action or "")
+end
+
 local function DrawBuyer()
+    local b = window.buyer
     local list, cards, chosen = Listings(), {}, nil
     for _, l in ipairs(list) do
-        if l.key == selected.buyer then chosen = l end
+        if l.key == b.list.picked then chosen = l end
     end
-    chosen = chosen or list[1]
+    chosen = chosen or list[1] -- until you click one, show the best match
     selected.buyer = chosen and chosen.key
     for _, l in ipairs(list) do
-        local title, icon = ItemLook(l.r.item, l.r.name, l.r.icon)
-        cards[#cards + 1] = { key = l.key, title = title, icon = icon, item = l.r.item, spell = tonumber(l.key:match("#(%d+)$")), sub = (CraftMarketDB.favs[l.who] and "|cffffd100Favourite|r " or "") .. l.who .. " - " .. l.zone }
+        local title, icon, quality = ItemLook(l.r.item, l.r.name, l.r.icon)
+        local incl = WithMats(l.r, l.f, l.markup)
+        cards[#cards + 1] = { key = l.key, title = title, icon = icon, quality = quality, item = l.r.item, spell = tonumber(l.key:match("#(%d+)$")),
+            sub = (CraftMarketDB.favs[l.who] and "|TInterface\\TargetingFrame\\UI-RaidTargetingIcon_1:12|t " or "") .. Name(l.who) .. " - " .. l.zone,
+            turn = TURN[l.turn or 0] or "Time not given",
+            price = Short(PriceOf(l)), alt = withMats and "My mats: " .. Short(l.f.own) or "Incl. mats: " .. Short(incl) }
     end
-    Fill(window.buyer.list, cards, "buyer")
-    local d = window.buyer.detail
+    Fill(b.list, cards, "buyer")
+    b.empty:SetShown(#cards == 0)
+    b.count:SetShown(#cards > 0)
+    b.sort:SetShown(#cards > 0)
+    b.count:SetText(#cards .. (#cards == 1 and " result" or " results") .. (lastAsk and GetTime() - lastAsk.time < 6 and ", still asking..." or ""))
+    if #cards == 0 then DrawEmpty(b.empty) end
+    local d = b.detail
     d:SetShown(chosen ~= nil)
     if not chosen then return end
-    local r, f = chosen.r, chosen.f
-    d.mats = r.mats
+    local r, f, mine = chosen.r, chosen.f, not found[chosen.key]
+    d.listing, d.mats = chosen, r.mats
     d.item, d.spell = r.item, tonumber(chosen.key:match("#(%d+)$"))
-    local title, icon = ItemLook(r.item, r.name, r.icon)
+    local title, icon, quality = ItemLook(r.item, r.name, r.icon)
     d.title:SetText(title)
-    d.icon:SetTexture(icon)
-    d.sub:SetText(chosen.who .. " - " .. chosen.zone)
-    d.ownValue:SetText(Money(f.own))
-    d.inclValue:SetText(Money((WithMats(r, f, chosen.markup))))
+    d.icon:Look(icon, quality)
+    d.sub:SetText(Name(chosen.who) .. " - " .. Location(chosen))
+    d.turn:SetText("Usually takes: " .. (TURN[chosen.turn or 0] or "not given"))
+    d.ownValue:SetText(Short(f.own))
+    d.inclValue:SetText(Short((WithMats(r, f, chosen.markup))))
     DrawMats(d, r, f, false, f.mode == "item")
     d.total:SetText(WithMats(r, f, chosen.markup) and TotalLine(r, f, chosen.markup) or "")
+    d.main:SetText(mine and "Edit in My shop" or "Whisper " .. Name(chosen.who))
+    d.fav:SetShown(not mine)
+    d.fav:SetOn(CraftMarketDB.favs[chosen.who] and true or false)
+    d.fav:SetText(CraftMarketDB.favs[chosen.who] and "Favourited" or "Favourite")
+    d.map:SetShown(not mine and (chosen.map or 0) ~= 0)
 end
+
+local DrawShop
 
 function Refresh()
     if not window or not window:IsShown() then return end
-    for _, key in ipairs({ "home", "crafter", "buyer" }) do window[key]:SetShown(view == key) end
+    for key, tab in pairs(window.tabs) do
+        window[key]:SetShown(view == key)
+        tab:SetOn(view == key)
+    end
+    for _, sync in ipairs(window.sync) do sync() end
     if view == "crafter" then DrawCrafter() elseif view == "buyer" then DrawBuyer() end
+    DrawShop()
+end
+
+-- a setting changed: update the map, the window and the options page
+local options
+local function Changed()
+    UpdatePins()
+    Refresh()
+    if options then options.sync() end
+end
+
+local function TurnMenu(owner)
+    MenuUtil.CreateContextMenu(owner, function(_, root)
+        for i, label in ipairs(TURN) do
+            root:CreateButton(label, function() me.turn = i Changed() end)
+        end
+        root:CreateButton("Don't say", function() me.turn = nil Changed() end)
+    end)
+end
+
+local function ProfMenu(owner)
+    MenuUtil.CreateContextMenu(owner, function(_, root)
+        local list = MyProfs()
+        if #list == 0 then root:CreateButton("Open a profession window first", function() end) end
+        for _, prof in ipairs(list) do
+            root:CreateCheckbox(prof, function() return OnMap(prof) end, function()
+                me.mapProfs[prof] = not OnMap(prof)
+                Changed()
+            end)
+        end
+    end)
 end
 
 local function Go(key)
     local focus = GetCurrentKeyBoardFocus()
     if focus then focus:ClearFocus() end
+    local moved = view ~= key
     view = key
     Refresh()
+    if moved and window then window[key].fade:Play() end
 end
 
 local function Fee()
@@ -622,8 +1019,6 @@ local function UpdateTotal()
     d.total:SetText(TotalLine(me.recipes[selected.crafter], Fee(), me.markup or 0))
 end
 
-local shop
-
 local function SearchAH(item)
     if not ahOpen then print("CraftMarket: open the auction house, then click the item again.") return end
     if scanner then print("CraftMarket: wait for the scan to finish.") return end
@@ -632,193 +1027,171 @@ local function SearchAH(item)
     C_AuctionHouse.SendBrowseQuery({ searchString = name, sorts = {}, filters = {}, itemClassFilters = {} })
 end
 
-local function DrawShop()
-    if not shop or not shop:IsShown() then return end
+-- the shopping list is shown on its own page and in a small window for the auction house
+local shops, small = {}, nil
+
+local function ShopList(parent, x, y, w, h)
+    local s = { parent = parent, w = w, rows = {} }
+    local scroll = CreateFrame("ScrollFrame", nil, parent, "UIPanelScrollFrameTemplate")
+    scroll:SetPoint("TOPLEFT", x, y)
+    scroll:SetSize(w, h)
+    scroll.scrollBarHideable = true
+    s.content = CreateFrame("Frame", nil, scroll)
+    s.content:SetSize(w, 1)
+    scroll:SetScrollChild(s.content)
+    s.empty = Text(parent, x, y - 8, "Nothing on your list yet.\nFind a craft and click 'Add mats to list'.", nil, nil, COLOR.dim)
+    s.total = Text(parent, x, y - h - 8, "", nil, w)
+    shops[#shops + 1] = s
+    return s
+end
+
+local function ShopRow(s, i)
+    local row = CreateFrame("Button", nil, s.content)
+    row:SetSize(s.w, 28)
+    row:SetPoint("TOPLEFT", 0, -(i - 1) * 28)
+    row:RegisterForClicks("LeftButtonUp", "RightButtonUp")
+    local shine = row:CreateTexture(nil, "HIGHLIGHT")
+    shine:SetAllPoints()
+    shine:SetColorTexture(1, 1, 1, 0.07)
+    row.tick = Icon(row, 0, -6, 16)
+    row.tick:SetTexture("Interface\\RaidFrame\\ReadyCheck-Ready")
+    row.icon = ItemIcon(row, 24, -4, 20)
+    row.count = Text(row, 52, -8, "", nil, 56)
+    row.label = Text(row, 108, -8, "", nil, s.w > 400 and 330 or s.w - 136)
+    row.price = RightText(row, 40, -8, nil, 180)
+    local function remove() me.shop[row.item] = nil DrawShop() end
+    Button(row, "x", s.w - 24, -4, 20, remove, nil, 20)
+    row:SetScript("OnClick", function(self, button)
+        if button == "RightButton" then remove() else SearchAH(self.item) end
+    end)
+    s.rows[i] = row
+    return row
+end
+
+function DrawShop()
+    if not me then return end
     local items = {}
     for item in pairs(me.shop) do items[#items + 1] = item end
     table.sort(items)
-    for i, item in ipairs(items) do
-        local row = shop.rows[i]
-        if not row then
-            row = CreateFrame("Button", nil, shop.content)
-            row:SetSize(280, 24)
-            row:SetPoint("TOPLEFT", 0, -(i - 1) * 24)
-            row:RegisterForClicks("LeftButtonUp", "RightButtonUp")
-            row:SetHighlightTexture("Interface\\QuestFrame\\UI-QuestTitleHighlight", "ADD")
-            row.tick = Icon(row, 0, -3, 18)
-            row.icon = Icon(row, 22, -3, 18)
-            row.label = Text(row, 46, -7, "", nil, 230)
-            row:SetScript("OnClick", function(self, button)
-                if button == "RightButton" then me.shop[self.item] = nil DrawShop() else SearchAH(self.item) end
-            end)
-            shop.rows[i] = row
+    if window then window.tabs.shopping:SetText(#items > 0 and "Shopping list (" .. #items .. ")" or "Shopping list") end
+    for _, s in ipairs(shops) do
+        if s.parent:IsShown() then
+            local left, unknown = 0, 0
+            for i, item in ipairs(items) do
+                local row, need = s.rows[i] or ShopRow(s, i), me.shop[item]
+                local count, have = Have(item, need)
+                local name, icon, quality = ItemLook(item)
+                local missing, each = math.max(need - have, 0), AHPrice(item)
+                if missing > 0 and each then left = left + missing * each elseif missing > 0 then unknown = unknown + 1 end
+                row.item = item
+                row.icon:Look(icon, quality)
+                row.tick:SetShown(missing == 0)
+                row.count:SetText(count)
+                row.label:SetText(name)
+                row.price:SetText(s.w < 400 and "" or missing == 0 and "|cff8fd18bDone|r" or each and Short(missing * each) or "|cff808080Price unknown|r")
+                row:Show()
+            end
+            for i = #items + 1, #s.rows do s.rows[i]:Hide() end
+            s.content:SetHeight(math.max(#items * 28, 1))
+            s.empty:SetShown(#items == 0)
+            s.total:SetText(left > 0 and "Still to buy: about |cfff3c95b" .. Short(left) .. "|r" .. (unknown > 0 and "plus " .. unknown .. " unknown" or "") or "")
         end
-        local need, have = me.shop[item], C_Item.GetItemCount(item)
-        local name, icon = ItemLook(item)
-        row.item = item
-        row.icon:SetTexture(icon)
-        row.tick:SetTexture("Interface\\RaidFrame\\ReadyCheck-Ready")
-        row.tick:SetShown(have >= need)
-        row.label:SetText(math.min(have, need) .. "/" .. need .. "  " .. name)
-        row:Show()
     end
-    for i = #items + 1, #shop.rows do shop.rows[i]:Hide() end
-    shop.content:SetHeight(math.max(#items * 24, 1))
-    shop.empty:SetShown(#items == 0)
 end
 
-local function OpenShop()
-    if not shop then
-        shop = Panel(UIParent, 0, 0, 340, 380)
-        shop:ClearAllPoints()
-        shop:SetPoint("LEFT", 30, 0)
-        shop:SetFrameStrata("DIALOG")
-        shop:SetMovable(true)
-        shop:EnableMouse(true)
-        shop:RegisterForDrag("LeftButton")
-        shop:SetScript("OnDragStart", shop.StartMoving)
-        shop:SetScript("OnDragStop", shop.StopMovingOrSizing)
-        Text(shop, 14, -12, "Shopping list", "GameFontNormalLarge")
-        Text(shop, 14, -34, "Click: search auction house. Right-click: remove.")
-        CreateFrame("Button", nil, shop, "UIPanelCloseButton"):SetPoint("TOPRIGHT", -4, -4)
-        local scroll = CreateFrame("ScrollFrame", nil, shop, "UIPanelScrollFrameTemplate")
-        scroll:SetPoint("TOPLEFT", 14, -54)
-        scroll:SetPoint("BOTTOMRIGHT", -34, 40)
-        shop.content = CreateFrame("Frame", nil, scroll)
-        shop.content:SetSize(280, 1)
-        scroll:SetScrollChild(shop.content)
-        shop.rows = {}
-        shop.empty = Text(shop, 14, -64, "Nothing on your list yet.")
-        Button(shop, "Clear list", 14, -348, 100, function() wipe(me.shop) DrawShop() end)
-    end
-    shop:Show()
-    DrawShop()
-end
-
-function CreateWindow()
-    local f = Panel(UIParent, 0, 0, 720, 490)
-    f:ClearAllPoints()
-    f:SetPoint("CENTER")
-    f:SetFrameStrata("HIGH")
+-- movable windows that remember where you put them
+local function Movable(f, key)
     f:SetMovable(true)
+    f:SetClampedToScreen(true)
     f:EnableMouse(true)
     f:RegisterForDrag("LeftButton")
     f:SetScript("OnDragStart", f.StartMoving)
-    f:SetScript("OnDragStop", f.StopMovingOrSizing)
-    _G.CraftMarketFrame = f
-    tinsert(UISpecialFrames, "CraftMarketFrame")
-    Text(f, 16, -14, "|cffffd100Craft|r|cffa335eeMarket|r", "GameFontNormalLarge")
-    CreateFrame("Button", nil, f, "UIPanelCloseButton"):SetPoint("TOPRIGHT", -4, -4)
-    Button(f, "Home", 440, -10, 70, function() Go("home") end)
-    Button(f, "Sell crafts", 514, -10, 80, function() Go("crafter") end)
-    Button(f, "Find crafter", 598, -10, 86, function() Go("buyer") end)
-    for _, key in ipairs({ "home", "crafter", "buyer" }) do
-        f[key] = CreateFrame("Frame", nil, f)
-        f[key]:SetAllPoints()
+    f:SetScript("OnDragStop", function()
+        f:StopMovingOrSizing()
+        local point, _, to, x, y = f:GetPoint()
+        CraftMarketDB[key] = { point, to, x, y }
+    end)
+    f:SetScale(CraftMarketDB.scale or 1)
+    local p = CraftMarketDB[key]
+    if p and p[1] then
+        f:ClearAllPoints()
+        f:SetPoint(p[1], UIParent, p[2], p[3], p[4])
     end
+    Paint(f, COLOR.window, COLOR.frame)
+    CreateFrame("Button", nil, f, "UIPanelCloseButton"):SetPoint("TOPRIGHT", -6, -6)
+end
 
-    local h = f.home
-    Text(h, 30, -70, "Skip the trade chat spam.", "GameFontNormalHuge")
-    Text(h, 30, -100, "Clear prices. No paid rankings.", "GameFontHighlight")
-    local function Tile(x, icon, title, line, key)
-        local t = Panel(h, x, -140, 320, 250, "Button")
-        Icon(t, 128, -30, 64):SetTexture(icon)
-        for i, s in ipairs({ title, line }) do
-            local label = Text(t, 10, -40 - i * 75, s, i == 1 and "GameFontNormalLarge" or "GameFontHighlight", 300)
-            label:SetJustifyH("CENTER")
+local function OpenShop()
+    if not small then
+        small = Panel(UIParent, 0, 0, 350, 400)
+        small:ClearAllPoints()
+        small:SetPoint("LEFT", 30, 0)
+        small:SetFrameStrata("DIALOG")
+        Movable(small, "smallPos")
+        Text(small, 16, -14, "Shopping list", "GameFontHighlightLarge")
+        Text(small, 16, -38, "Click a material to search the auction house.", "GameFontHighlightSmall", nil, COLOR.dim)
+        ShopList(small, 16, -58, 300, 276)
+        Button(small, "Clear list", 16, -364, 100, function() wipe(me.shop) DrawShop() end)
+        ScanButton(small, 122, -364, 160)
+    end
+    small:Show()
+    DrawShop()
+end
+
+local function OpenOptions()
+    if not options then return end
+    if InCombatLockdown() then print("CraftMarket: you can open the options after combat.") return end
+    Settings.OpenToCategory(options.category:GetID())
+end
+
+local function OptionsMenu(owner)
+    MenuUtil.CreateContextMenu(owner, function(_, root)
+        for _, o in ipairs({ { "Minimap button", "minimap" }, { "Crafters on the world map", "mapPins" }, { "Glowing map pins", "glow" } }) do
+            root:CreateCheckbox(o[1], function() return CraftMarketDB[o[2]] ~= false end, function()
+                CraftMarketDB[o[2]] = CraftMarketDB[o[2]] == false
+                UpdateMinimap()
+                Changed()
+            end)
         end
-        t:SetScript("OnClick", function() Go(key) end)
-        t:SetScript("OnEnter", function() t:SetBackdropColor(0.22, 0.14, 0.3, 1) end)
-        t:SetScript("OnLeave", function() t:SetBackdropColor(0.07, 0.06, 0.09, 0.96) end)
-    end
-    Tile(30, "Interface\\Icons\\INV_Misc_Note_01", "Find a crafter", "Compare prices and materials", "buyer")
-    Tile(370, "Interface\\Icons\\Trade_BlackSmithing", "Sell your crafts", "Set your own fees", "crafter")
-    Text(h, 30, -420, "Crafters: tick Available. Buyers: click Find crafters.")
+        root:CreateButton("All options...", OpenOptions)
+    end)
+end
 
-    Button(f, "Scan AH", 346, -10, 86, ScanAH)
-    local function Setting(x, label, key, apply)
-        local b
-        local function text() b:SetText(label .. (CraftMarketDB[key] ~= false and ": on" or ": off")) end
-        b = Button(h, "", x, -445, 200, function()
-            CraftMarketDB[key] = CraftMarketDB[key] == false
-            text()
-            apply()
-        end)
-        text()
-    end
-    Setting(30, "Crafters on world map", "mapPins", UpdatePins)
-    Setting(240, "Minimap button", "minimap", UpdateMinimap)
-    Button(h, "Shopping list", 450, -445, 200, OpenShop)
+-- opens chat with a message ready to send; you still press Enter yourself
+local function Whisper(l)
+    local bring = l.f.own and not (withMats and WithMats(l.r, l.f, l.markup))
+    local text = "/w " .. l.who .. " Hi! Can you craft " .. l.r.name .. " for me? " .. (bring and "I'll bring the mats." or "With mats included, please.")
+    if ChatFrameUtil and ChatFrameUtil.OpenChat then ChatFrameUtil.OpenChat(text) else ChatFrame_OpenChat(text) end
+end
 
-    local c = f.crafter
-    Text(c, 16, -66, "Your recipes", "GameFontNormalLarge")
-    c.list = List(c)
-    f.empty = Text(c, 40, -200, "Open your profession window,\nor tick 'Show all recipes'.")
-    local all = CreateFrame("CheckButton", nil, c, "UICheckButtonTemplate")
-    all:SetPoint("BOTTOMLEFT", 10, 6)
-    all:SetChecked(CraftMarketDB.showAll)
-    all:SetScript("OnClick", function(self)
-        CraftMarketDB.showAll = self:GetChecked() and true or false
-        Refresh()
-    end)
-    Text(c, 44, -465, "Show all recipes (test mode)")
-    local open = CreateFrame("CheckButton", nil, c, "UICheckButtonTemplate")
-    open:SetPoint("TOPLEFT", 180, -60)
-    open:SetChecked(me.available ~= false)
-    open:SetScript("OnClick", function(self) me.available = self:GetChecked() and true or false end)
-    Text(c, 212, -69, "Available")
-    local spot = CreateFrame("CheckButton", nil, c, "UICheckButtonTemplate")
-    spot:SetPoint("TOPLEFT", 180, -36)
-    spot:SetChecked(me.shareSpot ~= false)
-    spot:SetScript("OnClick", function(self) me.shareSpot = self:GetChecked() and true or false end)
-    Text(c, 212, -45, "Share my map spot")
-    local d = Detail(c, true)
-    c.detail = d
-    d.own = MoneyInput(d, 180, -62, function(v) Fee().own = v end)
-    d.mode = Button(d, "", 140, -85, 84, function()
-        local fee = Fee()
-        fee.mode = fee.mode ~= "item" and "item" or nil
-        Refresh()
-    end)
-    d.one = MoneyInput(d, 236, -88, function(v) Fee().incl = v end)
-    d.markLabel = Text(d, 242, -90, "Markup %")
-    d.markup = Box(d, 310, -87, 34, 3)
-    d.markup:SetNumeric(true)
-    d.markup:SetScript("OnTextChanged", function(self, userInput)
-        if userInput then me.markup = tonumber(self:GetText()) or 0 UpdateTotal() end
-    end)
-    d.save = function(item, v)
-        local fee = Fee()
-        fee.mats = fee.mats or {}
-        fee.mats[item] = v
-        UpdateTotal()
-    end
+local function ShowOnMap(l)
+    if InCombatLockdown() then print("CraftMarket: you can open the map after combat.") return end
+    local open = C_Map.OpenWorldMap or OpenWorldMap
+    if open then open(l.map) else print("CraftMarket: " .. Name(l.who) .. " is in " .. Location(l) .. ".") end
+end
 
-    local b = f.buyer
-    Text(b, 16, -48, "Search", "GameFontNormalSmall")
-    local search = Box(b, 22, -66, 160, 40)
-    search:SetScript("OnTextChanged", function(self)
-        filter = self:GetText():lower()
+local function BuildBuyer(b)
+    local function ask() FindCrafters(b.search:GetText()) end
+    b.search = Box(b, 16, -58, 656, 40, "Which craft do you need? For example: Crusader", function(self)
+        filter = strtrim(self:GetText()):lower()
         Refresh()
-    end)
-    local sort
-    sort = Button(b, "Sort: cheapest", 190, -64, 110, function()
-        nearest = not nearest
-        sort:SetText(nearest and "Sort: nearest" or "Sort: cheapest")
-        Refresh()
-    end)
-    b.list = List(b)
-    b.list:GetParent():SetPoint("TOPLEFT", 14, -122)
-    local function Menu(x, all, values, set)
+    end, 36, "GameFontHighlightMedium")
+    b.search:SetScript("OnEnterPressed", ask)
+    Button(b, "Search", 680, -58, 124, ask, "main", 36)
+
+    -- one quiet row of filters; an active one turns purple
+    local resets = {}
+    local function Menu(x, w, all, values, set)
         local button
-        button = Button(b, all, x, -92, 136, function()
+        local function choose(label, value)
+            set(value)
+            button:SetText(label)
+            button:SetOn(value ~= nil)
+        end
+        button = Arrow(Button(b, all, x, -102, w, function()
             MenuUtil.CreateContextMenu(button, function(_, root)
                 local function pick(label, value)
-                    root:CreateButton(label, function()
-                        set(value)
-                        button:SetText(label)
-                        Refresh()
-                    end)
+                    root:CreateButton(label, function() choose(label, value) Refresh() end)
                 end
                 pick(all, nil)
                 local seen, names = {}, {}
@@ -829,56 +1202,218 @@ function CreateWindow()
                 table.sort(names)
                 for _, v in ipairs(names) do pick(v, v) end
             end)
-        end)
-        return button
+        end))
+        local function reset() choose(all, nil) end
+        resets[#resets + 1] = reset
+        return reset
     end
-    local slotButton
-    Menu(16, "All professions", function(l) return l.r.prof end, function(v)
-        profFilter, slotFilter = v, nil
-        slotButton:SetText("All types")
+    Menu(16, 110, "Any zone", function(l) return l.zone end, function(v) zoneFilter = v end)
+    local resetType
+    Menu(132, 124, "Any profession", function(l) return l.r.prof end, function(v)
+        profFilter = v
+        if resetType then resetType() end
     end)
-    slotButton = Menu(160, "All types", function(l)
+    resetType = Menu(262, 96, "Any type", function(l)
         if not profFilter or l.r.prof == profFilter then return Category(l.r) end
     end, function(v) slotFilter = v end)
-    Button(b, "Find crafters", 190, -40, 110, FindCrafters)
-    local fav
-    fav = Button(b, "Favourites only: off", 318, -36, 160, function()
+    b.max = Box(b, 364, -102, 78, 6, "Max gold", function(self)
+        local gold = tonumber(self:GetText())
+        maxPrice = gold and gold * 10000 or nil
+        Refresh()
+    end)
+    b.max:SetSize(78, 24)
+    b.max:SetNumeric(true)
+    resets[#resets + 1] = function() b.max:SetText("") end
+    local fav = Button(b, "Favourites", 448, -102, 84, function(self)
         favOnly = not favOnly
-        fav:SetText(favOnly and "Favourites only: on" or "Favourites only: off")
+        self:SetOn(favOnly)
         Refresh()
     end)
-    local guild
-    guild = Button(b, "Showing: everyone", 200, -10, 140, function()
+    local guild = Button(b, "My guild", 538, -102, 74, function(self)
         guildOnly = not guildOnly
-        guild:SetText(guildOnly and "Showing: guild" or "Showing: everyone")
+        self:SetOn(guildOnly)
         Refresh()
     end)
-    d = Detail(b, false)
+    resets[#resets + 1] = function()
+        favOnly, guildOnly = false, false
+        fav:SetOn(false)
+        guild:SetOn(false)
+    end
+    Button(b, "Prices: I bring the mats", 618, -102, 186, function(self)
+        withMats = not withMats
+        self:SetText(withMats and "Prices: mats included" or "Prices: I bring the mats")
+        Refresh()
+    end)
+
+    b.count = Text(b, 16, -142, "", nil, 240, COLOR.dim)
+    b.sort = Button(b, "Cheapest first", 286, -136, 120, function(self)
+        nearest = not nearest
+        self:SetText(nearest and "My zone first" or "Cheapest first")
+        Refresh()
+    end)
+    b.list = List(b, -166, 418, 66)
+
+    local e = CreateFrame("Frame", nil, b)
+    b.empty = e
+    e:SetPoint("TOPLEFT", 16, -230)
+    e:SetSize(788, 160)
+    e.title = Text(e, 0, 0, "", "GameFontHighlightLarge", 788)
+    e.line = Text(e, 0, -30, "", nil, 788, COLOR.dim)
+    e.title:SetJustifyH("CENTER")
+    e.line:SetJustifyH("CENTER")
+    e.action = Button(e, "", 304, -62, 180, function(self)
+        if self:GetText() == "Clear filters" then
+            for _, reset in ipairs(resets) do reset() end
+            Refresh()
+        else
+            b.search:SetText("")
+            FindCrafters("")
+        end
+    end, nil, 30)
+
+    local d = Detail(b, -136, 448, -140)
     b.detail = d
-    d.ownValue = Text(d, 180, -64)
-    d.inclValue = Text(d, 180, -90)
-    Button(d, "Add to shopping list", 130, -316, 150, function()
-        local d = window.buyer.detail
+    d.turn = Text(d, 66, -50, "", nil, 284, COLOR.dim)
+    for i, label in ipairs({ "I bring the mats", "Mats included" }) do
+        local p = Panel(d, i == 1 and 14 or 186, -76, 164, 52)
+        Paint(p, COLOR.field, COLOR.field)
+        Text(p, 10, -9, label, "GameFontHighlightSmall", 144, COLOR.dim)
+        d[i == 1 and "ownValue" or "inclValue"] = Text(p, 10, -26, "", "GameFontHighlightMedium", 150, COLOR.gold)
+    end
+    RightText(d, 14, -140, "GameFontHighlightSmall", 52, COLOR.dim):SetText("Have")
+    d.main = Button(d, "", 14, -364, 336, function()
+        if found[d.listing.key] then Whisper(d.listing) return end
+        selected.crafter = tonumber(d.listing.key:match("#(%d+)$"))
+        Go("crafter")
+    end, "main", 36)
+    Button(d, "Add mats to list", 14, -408, 114, function()
         if not d.mats or #d.mats == 0 then print("CraftMarket: no materials known for this craft.") return end
         for _, m in ipairs(d.mats) do me.shop[m.item] = (me.shop[m.item] or 0) + m.qty end
-        OpenShop()
-    end)
-    Button(d, "Favourite +/-", 12, -316, 110, function()
-        local l = selected.buyer and found[selected.buyer]
-        if not l then print("CraftMarket: that's your own listing.") return end
-        CraftMarketDB.favs[l.who] = not CraftMarketDB.favs[l.who] or nil
+        print("CraftMarket: added to your shopping list.")
+        DrawShop()
+    end, nil, 26)
+    d.map = Button(d, "Show on map", 134, -408, 106, function() ShowOnMap(d.listing) end, nil, 26)
+    d.fav = Button(d, "", 246, -408, 104, function()
+        local who = d.listing.who
+        CraftMarketDB.favs[who] = not CraftMarketDB.favs[who] or nil
         Refresh()
         UpdatePins()
+    end, nil, 26)
+end
+
+local function BuildCrafter(c, sync)
+    local top = Panel(c, 16, -58, 788, 50)
+    c.status = Text(top, 14, -9, "", "GameFontHighlightMedium", 600)
+    c.about = Text(top, 14, -29, "", nil, 600, COLOR.dim)
+    c.steps = {}
+    for i, label in ipairs({ "Open your profession window", "Set a price on a craft", "Open your shop" }) do
+        local step = Text(top, ({ 14, 236, 424 })[i], -19, "", nil, ({ 216, 182, 160 })[i])
+        step.label = label
+        c.steps[i] = step
+    end
+    c.open = Button(top, "", 654, -12, 120, function()
+        me.available = me.available == false
+        Changed()
+    end, nil, 26)
+
+    c.turn = Arrow(Button(c, "", 16, -116, 214, TurnMenu))
+    Arrow(Button(c, "Professions on map", 236, -116, 164, ProfMenu))
+    local spot = Button(c, "", 440, -116, 180, function()
+        me.shareSpot = me.shareSpot == false
+        Changed()
     end)
-    Button(d, "Whisper", 290, -316, 84, function()
-        local who = selected.buyer and found[selected.buyer] and found[selected.buyer].who
-        if not who then print("CraftMarket: that's your own listing.") return end
-        if ChatFrameUtil and ChatFrameUtil.SendTell then ChatFrameUtil.SendTell(who)
-        else ChatFrame_OpenChat("/w " .. who .. " ") end
+    ScanButton(c, 626, -116, 178)
+    Text(c, 16, -156, "Your crafts", "GameFontHighlightMedium")
+    local all = Button(c, "", 276, -150, 130, function()
+        CraftMarketDB.showAll = not CraftMarketDB.showAll
+        Changed()
     end)
+    sync[#sync + 1] = function()
+        c.turn:SetText("Usually takes: " .. (TURN[me.turn or 0] or "not set"))
+        spot:SetOn(me.shareSpot ~= false)
+        spot:SetText("Share my map spot: " .. (me.shareSpot ~= false and "on" or "off"))
+        all:SetOn(CraftMarketDB.showAll and true or false)
+        all:SetText("All recipes: " .. (CraftMarketDB.showAll and "on" or "off"))
+    end
+    c.list = List(c, -180, 404, 50)
+    c.empty = Text(c, 16, -196, "", nil, nil, COLOR.dim)
+
+    local d = Detail(c, -150, 434, -172)
+    c.detail = d
+    Text(d, 14, -69, "Buyer brings the mats")
+    d.own = MoneyInput(d, 198, -65, function(v) Fee().own = v end)
+    local function Mode(label, x, mode)
+        return Button(d, label, x, -96, 165, function() Fee().mode = mode Refresh() end)
+    end
+    Text(d, 14, -200, "", nil)
+    d.single = Mode("One price", 14, nil)
+    d.each = Mode("Price each material", 185, "item")
+    d.priceLabel = Text(d, 14, -135, "", nil, 180)
+    d.one = MoneyInput(d, 198, -131, function(v) Fee().incl = v end)
+    d.markup = Box(d, 198, -131, 48, 3, nil, function(self, userInput)
+        if userInput then me.markup = tonumber(self:GetText()) or 0 UpdateTotal() end
+    end)
+    d.markup:SetNumeric(true)
+    d.save = function(item, v)
+        local fee = Fee()
+        fee.mats = fee.mats or {}
+        fee.mats[item] = v
+        UpdateTotal()
+    end
+    d.suggest = Text(d, 14, -394, "", "GameFontHighlightSmall", 336, COLOR.dim)
+end
+
+local function BuildShopping(p)
+    Text(p, 16, -62, "Materials to get", "GameFontHighlightLarge")
+    Text(p, 16, -86, "Click a material to search for it at the auction house. It ticks off once you have enough.", nil, nil, COLOR.dim)
+    ShopList(p, 16, -114, 764, 408)
+    Button(p, "Open small window", 16, -558, 160, OpenShop, nil, 26)
+    ScanButton(p, 182, -558, 160, 26)
+    Button(p, "Clear list", 704, -558, 100, function() wipe(me.shop) DrawShop() end, nil, 26)
+end
+
+function CreateWindow()
+    local f = Panel(UIParent, 0, 0, 820, 600)
+    f:ClearAllPoints()
+    f:SetPoint("CENTER")
+    f:SetFrameStrata("HIGH")
+    Movable(f, "pos")
+    _G.CraftMarketFrame = f
+    f.sync, f.tabs = {}, {} -- sync redraws settings that can also be changed on the options page
+    tinsert(UISpecialFrames, "CraftMarketFrame")
+    Icon(f, 14, -10, 26):SetTexture(LOGO)
+    Text(f, 48, -16, "CraftMarket", "GameFontHighlightLarge")
+    for _, t in ipairs({ { "buyer", "Find a crafter", 180, 120 }, { "crafter", "My shop", 306, 84 }, { "shopping", "Shopping list", 396, 140 } }) do
+        local key = t[1]
+        local page = CreateFrame("Frame", nil, f)
+        page:SetAllPoints()
+        page.fade = page:CreateAnimationGroup()
+        local a = page.fade:CreateAnimation("Alpha")
+        a:SetFromAlpha(0.2)
+        a:SetToAlpha(1)
+        a:SetDuration(0.18)
+        f[key] = page
+        f.tabs[key] = Button(f, t[2], t[3], -10, t[4], function() Go(key) end, "tab", 35)
+    end
+    Arrow(Button(f, "Options", 694, -12, 80, OptionsMenu))
+    local line = f:CreateTexture(nil, "ARTWORK")
+    line:SetPoint("TOPLEFT", 1, -45)
+    line:SetSize(818, 1)
+    line:SetColorTexture(unpack(COLOR.line))
+    BuildBuyer(f.buyer)
+    BuildCrafter(f.crafter, f.sync)
+    BuildShopping(f.shopping)
     f:Hide()
     return f
 end
+
+-- window size from the options page
+local function SetWindowScale(scale)
+    CraftMarketDB.scale = scale
+    if window then window:SetScale(scale) end
+    if small then small:SetScale(scale) end
+end
+
 local mini
 local function Toggle()
     window = window or CreateWindow()
@@ -895,7 +1430,7 @@ function UpdateMinimap()
         local icon = mini:CreateTexture(nil, "BACKGROUND")
         icon:SetSize(20, 20)
         icon:SetPoint("CENTER")
-        icon:SetTexture("Interface\\Icons\\Trade_BlackSmithing")
+        icon:SetTexture(LOGO)
         local border = mini:CreateTexture(nil, "OVERLAY")
         border:SetSize(53, 53)
         border:SetPoint("TOPLEFT")
@@ -929,10 +1464,82 @@ function UpdateMinimap()
     mini:SetShown(CraftMarketDB.minimap ~= false)
 end
 
+-- the page under Options > AddOns > CraftMarket
+local function CreateOptions()
+    if options or not (Settings and Settings.RegisterCanvasLayoutCategory) then return end
+    options = CreateFrame("Frame")
+    options:Hide()
+    Icon(options, 16, -14, 32):SetTexture(LOGO)
+    Text(options, 56, -22, "CraftMarket", "GameFontNormalLarge")
+    local checks, y = {}, -60
+    local function Check(label, store, key, onByDefault)
+        local b = CreateFrame("CheckButton", nil, options, "UICheckButtonTemplate")
+        b:SetPoint("TOPLEFT", 16, y)
+        Text(options, 50, y - 10, label, "GameFontHighlight")
+        checks[#checks + 1] = function()
+            local v = store()[key]
+            if onByDefault then b:SetChecked(v ~= false) else b:SetChecked(v and true or false) end
+        end
+        b:SetScript("OnClick", function(self)
+            store()[key] = self:GetChecked() and true or false
+            UpdateMinimap()
+            Changed()
+        end)
+        y = y - 30
+    end
+    local function Heading(label)
+        Text(options, 20, y - 8, label, "GameFontNormal")
+        y = y - 28
+    end
+    local function Account() return CraftMarketDB end
+    local function Character() return me end
+    Heading("Display (all characters)")
+    Check("Show the minimap button", Account, "minimap", true)
+    Check("Show crafters on the world map", Account, "mapPins", true)
+    Check("Make crafter pins glow", Account, "glow", true)
+    Check("Show all my recipes, including low-level ones", Account, "showAll", false)
+    Heading("Crafting (this character)")
+    Check("Open my shop: let buyers find my priced crafts", Character, "available", true)
+    Check("Share my map spot", Character, "shareSpot", true)
+    local turn = Arrow(Button(options, "", 20, y - 8, 220, TurnMenu))
+    Arrow(Button(options, "Professions on map", 250, y - 8, 180, ProfMenu))
+    y = y - 46
+    Heading("Window size")
+    local size = Panel(options, 20, y - 10, 220, 14, "Slider")
+    Paint(size, COLOR.field, COLOR.line)
+    size:SetOrientation("HORIZONTAL")
+    size:SetThumbTexture(WHITE)
+    size:GetThumbTexture():SetSize(12, 20)
+    size:GetThumbTexture():SetVertexColor(unpack(COLOR.gold))
+    size:SetMinMaxValues(80, 140)
+    size:SetValueStep(5)
+    size:SetObeyStepOnDrag(true)
+    local percent = Text(options, 252, y - 11, "")
+    size:SetScript("OnValueChanged", function(_, value)
+        value = math.floor(value / 5 + 0.5) * 5
+        percent:SetText(value .. "%")
+        SetWindowScale(value / 100)
+    end)
+    Button(options, "Open CraftMarket", 20, y - 46, 220, function()
+        if SettingsPanel and HideUIPanel then HideUIPanel(SettingsPanel) end
+        if not window or not window:IsShown() then SlashCmdList["CRAFTMARKET"]("") end
+    end)
+    function options.sync()
+        for _, check in ipairs(checks) do check() end
+        size:SetValue((CraftMarketDB.scale or 1) * 100)
+        turn:SetText("Usually takes: " .. (TURN[me.turn or 0] or "not set"))
+    end
+    options:SetScript("OnShow", options.sync)
+    options.sync()
+    options.category = Settings.RegisterCanvasLayoutCategory(options, "CraftMarket")
+    Settings.RegisterAddOnCategory(options.category)
+end
+
 SLASH_CRAFTMARKET1 = "/craftmarket"
 SLASH_CRAFTMARKET2 = "/cm"
 SlashCmdList["CRAFTMARKET"] = function(arg)
     if arg == "list" then OpenShop() return end
+    if arg == "options" and options then OpenOptions() return end
     if arg == "mats" then
         local total, with = 0, 0
         for _, r in pairs(me.recipes) do
@@ -998,18 +1605,33 @@ events:SetScript("OnEvent", function(_, event, prefix, msg, _, sender)
         me = CraftMarketDB.chars[key] or { recipes = {}, fees = {} }
         CraftMarketDB.chars[key] = me
         me.shop = me.shop or {}
+        me.mapProfs = me.mapProfs or {}
+        CreateOptions()
         local saved = 0
         for _, f in pairs(me.fees) do
             if f.own or f.incl or f.mats then saved = saved + 1 end
         end
-        print("CraftMarket 0.10.2 loaded. Saved fees found: " .. saved .. ". Type /cm to open it.")
+        print("CraftMarket 0.11.0 loaded. Saved fees found: " .. saved .. ". Type /cm to open it.")
         return
     end
     if not me then return end
     if event == "AUCTION_HOUSE_SHOW" or event == "AUCTION_HOUSE_CLOSED" then ahOpen = event == "AUCTION_HOUSE_SHOW" return end
-    if event == "AUCTION_HOUSE_BROWSE_RESULTS_UPDATED" then SaveBrowse(C_AuctionHouse.GetBrowseResults()) return end
-    if event == "AUCTION_HOUSE_BROWSE_RESULTS_ADDED" then SaveBrowse(prefix) return end
-    if event == "BAG_UPDATE_DELAYED" then DrawShop() return end
+    if event == "AUCTION_HOUSE_BROWSE_RESULTS_UPDATED" then
+        local results = C_AuctionHouse.GetBrowseResults()
+        SaveBrowse(results)
+        if scanner then scan.count = #(results or {}) DrawScan() end
+        return
+    end
+    if event == "AUCTION_HOUSE_BROWSE_RESULTS_ADDED" then
+        SaveBrowse(prefix)
+        if scanner then scan.count = scan.count + #(prefix or {}) DrawScan() end
+        return
+    end
+    if event == "BAG_UPDATE_DELAYED" then
+        DrawShop()
+        if not GetCurrentKeyBoardFocus() then Refresh() end
+        return
+    end
     if event == "GET_ITEM_INFO_RECEIVED" then DrawShop() else Scan() end
     -- don't redraw while something is being typed
     if not GetCurrentKeyBoardFocus() then Refresh() end
