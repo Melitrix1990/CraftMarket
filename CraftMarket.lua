@@ -1,4 +1,4 @@
--- CraftMarket 0.10.1: landing page, crafter pricing and a preview of the buyer view.
+-- CraftMarket 0.10.2: landing page, crafter pricing and a preview of the buyer view.
 local window, me, filter, nearest = nil, nil, "", false
 local CreateWindow, UpdateMinimap, FindCrafters
 local view, selected, Refresh = "home", {}, nil
@@ -1002,7 +1002,7 @@ events:SetScript("OnEvent", function(_, event, prefix, msg, _, sender)
         for _, f in pairs(me.fees) do
             if f.own or f.incl or f.mats then saved = saved + 1 end
         end
-        print("CraftMarket 0.10.1 loaded. Saved fees found: " .. saved .. ". Type /cm to open it.")
+        print("CraftMarket 0.10.2 loaded. Saved fees found: " .. saved .. ". Type /cm to open it.")
         return
     end
     if not me then return end
