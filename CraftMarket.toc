@@ -1,9 +1,0 @@
-## Interface: 16001
-## Title: CraftMarket Forever
-## Notes: Find crafters, send craft requests and set your crafting fees.
-## Version: 0.14.0
-## IconTexture: Interface\AddOns\CraftMarket\Icon
-## OptionalDeps: Auctionator
-## SavedVariables: CraftMarketDB
-
-CraftMarket.lua

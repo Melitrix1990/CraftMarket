@@ -1,0 +1,9 @@
+## Interface: 16001
+## Title: CraftMatch
+## Notes: Find crafters, send craft requests and set your crafting fees.
+## Version: 0.15.0
+## IconTexture: Interface\AddOns\CraftMatch\Icon
+## OptionalDeps: Auctionator
+## SavedVariables: CraftMatchDB
+
+CraftMatch.lua

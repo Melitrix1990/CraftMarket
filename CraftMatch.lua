@@ -1,9 +1,9 @@
--- CraftMarket Forever 0.14.0: a crafting marketplace. Crafters set prices, buyers search and send requests.
-local ART = "Interface\\AddOns\\CraftMarket\\"
+-- CraftMatch 0.15.0: a crafting board. Crafters set prices, buyers search and send requests.
+local ART = "Interface\\AddOns\\CraftMatch\\"
 local LOGO, GLOW = ART .. "Icon", ART .. "Glow"
 local window, me, filter, nearest = nil, nil, "", false
 local CreateWindow, UpdateMinimap, FindCrafters
-local NAME = "CraftMarket Forever"
+local NAME = "CraftMatch"
 local function Say(text) print(NAME .. ": " .. text) end
 local req = {} -- everything about craft requests; filled in further down
 local view, selected, Refresh = "home", {}, nil
@@ -14,7 +14,7 @@ local function Money(c)
     return coin(math.floor(c / 10000), "Gold") .. coin(math.floor(c / 100) % 100, "Silver") .. coin(c % 100, "Copper")
 end
 
--- the only professions CraftMarket handles, by skill line so it also works in other languages: name and icon
+-- the only professions CraftMatch handles, by skill line so it also works in other languages: name and icon
 local PROF_ICONS = { [164] = { "Blacksmithing", "Trade_BlackSmithing" }, [165] = { "Leatherworking", "Trade_LeatherWorking" },
     [171] = { "Alchemy", "Trade_Alchemy" }, [185] = { "Cooking", "INV_Misc_Food_15" }, [197] = { "Tailoring", "Trade_Tailoring" },
     [202] = { "Engineering", "Trade_Engineering" }, [333] = { "Enchanting", "Trade_Engraving" } }
@@ -40,7 +40,7 @@ local function ProfOf(id, fallback)
 end
 
 local function Wanted(r)
-    if CraftMarketDB.showAll then return true end
+    if CraftMatchDB.showAll then return true end
     if r.prof == "Enchanting" or r.name:find("^Transmute") then return true end
     if not r.item then return false end
     local _, _, quality, _, minLevel, _, _, _, _, _, _, classID, _, bind = C_Item.GetItemInfo(r.item)
@@ -291,7 +291,7 @@ local function WithMats(r, f, markup)
     return math.floor(sum * (1 + markup / 100) + 0.5), sum
 end
 
-local PREFIX, CHANNEL = "CraftMkt", "CraftMarketNet"
+local PREFIX, CHANNEL = "CraftMatch", "CraftMatchNet"
 local found, queue, asked, token = {}, {}, {}, tostring(math.random(100000, 999999))
 req.urgent, req.news = {}, {} -- messages that go before search answers; pop-ups waiting their turn
 local spots, lastAsk = {}, nil -- map spots crafters shared; the last search we sent
@@ -367,20 +367,46 @@ end
 local function AHPrice(item)
     local api = Auctionator and Auctionator.API and Auctionator.API.v1
     if api then
-        local ok, price = pcall(api.GetAuctionPriceByItemID, "CraftMarket", item)
+        local ok, price = pcall(api.GetAuctionPriceByItemID, "CraftMatch", item)
         if ok and price then return price, "Auctionator" end
     end
-    local seen = CraftMarketDB.ah[item]
+    local seen = CraftMatchDB.ah[item]
     if seen then return seen.price, "seen " .. date("%d %b %H:%M", seen.time) end
 end
 
+-- one price a day, for the last 60 scan days, of what you craft and the materials you need for it
+local function SaveHistory(item)
+    local days, price, day = CraftMatchDB.history[item] or {}, CraftMatchDB.ah[item].price, date("%Y%m%d")
+    CraftMatchDB.history[item] = days
+    local last = days[#days]
+    if last and last.day == day then last.price = price return end
+    days[#days + 1] = { day = day, at = time(), price = price }
+    if #days > 60 then table.remove(days, 1) end
+end
+
+local function Watched()
+    local want = {}
+    for id in pairs(me and me.fees or {}) do
+        if Priced(id) then
+            if me.recipes[id].item then want[me.recipes[id].item] = true end
+            for _, m in ipairs(me.recipes[id].mats or {}) do want[m.item] = true end
+        end
+    end
+    for _, s in ipairs(CraftMatchDB.sales) do
+        if s.item then want[s.item] = true end
+    end
+    return want
+end
+
 local function SaveBrowse(results)
+    local want = Watched()
     for _, r in ipairs(results or {}) do
         local item = r.itemKey and r.itemKey.itemID
-        local old = item and CraftMarketDB.ah[item]
+        local old = item and CraftMatchDB.ah[item]
         if item and r.minPrice and r.minPrice > 0 and (r.totalQuantity or 0) > 0
             and not (old and time() - old.time < 600 and old.price < r.minPrice) then
-            CraftMarketDB.ah[item] = { price = r.minPrice, time = time() }
+            CraftMatchDB.ah[item] = { price = r.minPrice, time = time() }
+            if want[item] then SaveHistory(item) end
         end
     end
 end
@@ -492,9 +518,9 @@ end
 local UpdatePins, OpenCrafter, Changed
 
 -- which kinds of crafters you want to see on the world map; saved for all your characters
-local function MapShows(line) return not CraftMarketDB.mapHide[line] end
+local function MapShows(line) return not CraftMatchDB.mapHide[line] end
 local function ToggleMap(line)
-    CraftMarketDB.mapHide[line] = MapShows(line) or nil
+    CraftMatchDB.mapHide[line] = MapShows(line) or nil
     Changed()
 end
 
@@ -503,9 +529,9 @@ local function MapMenu(owner)
         for _, line in ipairs(PROF_ORDER) do
             root:CreateCheckbox(Mark(ProfIcon(ProfName(line)), 16) .. ProfName(line), function() return MapShows(line) end, function() ToggleMap(line) end)
         end
-        root:CreateButton("Show all professions", function() wipe(CraftMarketDB.mapHide) Changed() end)
+        root:CreateButton("Show all professions", function() wipe(CraftMatchDB.mapHide) Changed() end)
         root:CreateButton("Hide all professions", function()
-            for _, line in ipairs(PROF_ORDER) do CraftMarketDB.mapHide[line] = true end
+            for _, line in ipairs(PROF_ORDER) do CraftMatchDB.mapHide[line] = true end
             Changed()
         end)
         root:CreateCheckbox("Favourites only", function() return mapFavs end, function() mapFavs = not mapFavs UpdatePins() end)
@@ -611,8 +637,8 @@ end
 local PIN_SIZE = 1.7 -- badges are drawn at 26, so 44 on screen
 local pinScale -- the map zoom the pins were last drawn for
 function UpdatePins()
-    if not CraftMarketDB or not WorldMapFrame or not WorldMapFrame:IsShown() then return end
-    local enabled = CraftMarketDB.mapPins ~= false
+    if not CraftMatchDB or not WorldMapFrame or not WorldMapFrame:IsShown() then return end
+    local enabled = CraftMatchDB.mapPins ~= false
     if not mapButton then
         mapButton = Arrow(Button(WorldMapFrame.ScrollContainer, "", 0, 0, 170, MapMenu))
         mapButton:ClearAllPoints()
@@ -640,9 +666,9 @@ function UpdatePins()
             local line = LineOf(prof)
             if line and not MapShows(line) then c.profs[prof] = nil end
         end
-        if next(c.profs) and (not mapFavs or CraftMarketDB.favs[who]) then
+        if next(c.profs) and (not mapFavs or CraftMatchDB.favs[who]) then
             local x, y = Project(c.map, c.x, c.y, map)
-            if x then c.px, c.py, c.fav = x * w, y * h, CraftMarketDB.favs[who] and true or false list[#list + 1] = c end
+            if x then c.px, c.py, c.fav = x * w, y * h, CraftMatchDB.favs[who] and true or false list[#list + 1] = c end
         end
     end
     -- you first, then favourites, then by name, so pins don't swap places while you zoom
@@ -682,7 +708,7 @@ function UpdatePins()
         p.lines, p.people = g.lines, g.people
         p.icon:SetTexture(ProfIcon(best))
         p.count:SetText(#g.lines > 1 and #g.lines or "")
-        local glow = CraftMarketDB.glow ~= false
+        local glow = CraftMatchDB.glow ~= false
         p.halo:SetShown(glow and g.fav)
         p.glow:SetShown(glow)
         if g.fav then p.glow:SetVertexColor(1, 1, 0.85) else p.glow:SetVertexColor(1, 0.82, 0.45) end
@@ -712,7 +738,7 @@ end
 local scan = { count = 0, buttons = {} }
 
 local function DrawScan()
-    local total = CraftMarketDB.scanSize
+    local total = CraftMatchDB.scanSize
     local part = scanner and total and total > 0 and math.min(scan.count / total, 0.99)
     for _, b in ipairs(scan.buttons) do
         b.fill:SetShown(scanner ~= nil)
@@ -745,7 +771,7 @@ local function ScanAH()
         if not ahOpen then EndScan("Scan stopped", "scan stopped because the auction house was closed.")
         elseif waited > 600 then EndScan("Scan stopped", "scan stopped, it was taking too long.")
         elseif waited > 2 and C_AuctionHouse.HasFullBrowseResults() then
-            if scan.count > 0 then CraftMarketDB.scanSize = scan.count end
+            if scan.count > 0 then CraftMatchDB.scanSize = scan.count end
             EndScan("Scan finished", "scan finished, " .. scan.count .. " items checked.")
         elseif waited > 2 and C_AuctionHouse.IsThrottledMessageSystemReady() then
             C_AuctionHouse.RequestMoreBrowseResults()
@@ -849,7 +875,7 @@ end
 local function Receive(msg, sender)
     local part = { strsplit("~", (msg:gsub("|", ""))) }
     if part[1] == "Q" then
-        if part[2] ~= token then Answer(sender, part[2], part[3] or "") end
+        if part[2] ~= token then Answer(sender, part[2], part[3] or "") req.Vouch(sender) end
         return
     end
     if part[1] == "P" then
@@ -862,6 +888,11 @@ local function Receive(msg, sender)
             spots[sender] = { map = map, x = x, y = y, profs = profs }
             UpdatePins()
         end
+        return
+    end
+    if part[1] == "V" then
+        req.Vouched(part, sender)
+        if not GetCurrentKeyBoardFocus() then Refresh() end
         return
     end
     if req.Receive(part, sender) then return end
@@ -910,7 +941,7 @@ local function Listings()
     end
     for _, l in ipairs(all) do
         local mine, price = GetGuildInfo("player"), PriceOf(l)
-        if (not favOnly or CraftMarketDB.favs[l.who]) and (not guildOnly or (mine and l.guild == mine)) and (l.f.own or WithMats(l.r, l.f, l.markup)) and Matches(l.r, filter)
+        if (not favOnly or CraftMatchDB.favs[l.who]) and (not guildOnly or (mine and l.guild == mine)) and (l.f.own or WithMats(l.r, l.f, l.markup)) and Matches(l.r, filter)
             and (not profFilter or l.r.prof == profFilter) and (not slotFilter or Category(l.r) == slotFilter)
             and (not zoneFilter or l.zone == zoneFilter) and (not whoFilter or l.who == whoFilter) and (not maxPrice or (price and price <= maxPrice)) then
             out[#out + 1] = l
@@ -918,7 +949,7 @@ local function Listings()
     end
     table.sort(out, function(a, b)
         if nearest and (a.zone == zone) ~= (b.zone == zone) then return a.zone == zone end
-        local fa, fb = CraftMarketDB.favs[a.who], CraftMarketDB.favs[b.who]
+        local fa, fb = CraftMatchDB.favs[a.who], CraftMatchDB.favs[b.who]
         if fa ~= fb then return fa == true end
         local x, y = PriceOf(a) or math.huge, PriceOf(b) or math.huge
         if x ~= y then return x < y end
@@ -1097,6 +1128,18 @@ local function Suggestion(r)
     return "Suggested: fee " .. Short(mine - mats) .. "or with mats " .. Short(mine)
 end
 
+-- where the auction prices of these materials come from, with the date of the oldest one
+local function ScanNote(mats)
+    local oldest, other
+    for _, m in ipairs(mats or {}) do
+        local price, source = AHPrice(m.item)
+        if source == "Auctionator" then other = true
+        elseif price then oldest = math.min(oldest or math.huge, CraftMatchDB.ah[m.item].time) end
+    end
+    if oldest then return "your latest auction house scan (" .. date("%d %b %H:%M", oldest) .. ")" end
+    return other and "Auctionator's latest auction house scan" or nil
+end
+
 local function PricedCount()
     local n = 0
     for id in pairs(me.fees) do if Priced(id) then n = n + 1 end end
@@ -1166,7 +1209,7 @@ local function DrawCrafter()
     Fill(c.list, cards, "crafter")
     c.empty:SetShown(#cards == 0)
     c.empty:SetText(read and "None of your recipes are on the short list.\nClick 'All recipes: off' above to see everything you can make."
-        or "Open your " .. (shopProf or "profession") .. " window once.\nCraftMarket Forever reads your recipes for you.")
+        or "Open your " .. (shopProf or "profession") .. " window once.\nCraftMatch reads your recipes for you.")
     c.openProf:SetShown(#cards == 0 and not read and shopProf ~= nil)
     if shopProf then
         c.openProf.mark = ProfIcon(shopProf)
@@ -1189,6 +1232,9 @@ local function DrawCrafter()
     d.one:SetShown(not item)
     d.one:Set(f.incl)
     d.markup:SetShown(item)
+    d.fromAH:SetShown(item and #(r.mats or {}) > 0)
+    local note = item and ScanNote(r.mats)
+    d.scanNote:SetText(note and "Auction prices are from " .. note .. "." or "")
     d.markup:SetText(tostring(me.markup or 0))
     d.markup:SetCursorPosition(0)
     d.priceLabel:SetText(item and "Markup % (all your crafts)" or Mark(MARK.crate) .. "Price with mats")
@@ -1297,7 +1343,7 @@ local function DrawBuyer()
         local title, icon, quality = ItemLook(l.r.item, l.r.name, l.r.icon)
         local incl = WithMats(l.r, l.f, l.markup)
         cards[#cards + 1] = { key = l.key, title = title, icon = icon, quality = quality, item = l.r.item, spell = tonumber(l.key:match("#(%d+)$")),
-            sub = (CraftMarketDB.favs[l.who] and "|TInterface\\TargetingFrame\\UI-RaidTargetingIcon_1:12|t " or "") .. Name(l.who) .. " - " .. l.zone,
+            sub = (CraftMatchDB.favs[l.who] and "|TInterface\\TargetingFrame\\UI-RaidTargetingIcon_1:12|t " or "") .. Name(l.who) .. " - " .. l.zone,
             turn = Mark(MARK.time, 12) .. (TURN[l.turn or 0] or "Time not given"),
             price = Short(PriceOf(l)), alt = withMats and "My mats: " .. Short(l.f.own) or "Incl. mats: " .. Short(incl) }
     end
@@ -1321,6 +1367,7 @@ local function DrawBuyer()
     d.icon:Look(icon, quality)
     d.sub:SetText(Name(chosen.who) .. " - " .. Location(chosen))
     d.turn:SetText(Mark(MARK.time, 12) .. "Usually takes: " .. (TURN[chosen.turn or 0] or "not given"))
+    d.known:SetText(mine and "" or req.Known(chosen.who))
     d.ownValue:SetText(Short(f.own))
     d.inclValue:SetText(Short((WithMats(r, f, chosen.markup))))
     DrawMats(d, r, f, false, f.mode == "item")
@@ -1333,8 +1380,8 @@ local function DrawBuyer()
     d.main:SetWidth(asks and 220 or 336)
     d.whisper:SetShown(asks and true or false)
     d.fav:SetShown(not mine)
-    d.fav:SetOn(CraftMarketDB.favs[chosen.who] and true or false)
-    d.fav:SetText(CraftMarketDB.favs[chosen.who] and "Favourited" or "Favourite")
+    d.fav:SetOn(CraftMatchDB.favs[chosen.who] and true or false)
+    d.fav:SetText(CraftMatchDB.favs[chosen.who] and "Favourited" or "Favourite")
     d.map:SetShown(not mine and (chosen.map or 0) ~= 0)
 end
 
@@ -1504,10 +1551,10 @@ local function Movable(f, key)
     f:SetScript("OnDragStop", function()
         f:StopMovingOrSizing()
         local point, _, to, x, y = f:GetPoint()
-        CraftMarketDB[key] = { point, to, x, y }
+        CraftMatchDB[key] = { point, to, x, y }
     end)
-    f:SetScale(CraftMarketDB.scale or 1)
-    local p = CraftMarketDB[key]
+    f:SetScale(CraftMatchDB.scale or 1)
+    local p = CraftMatchDB[key]
     if p and p[1] then
         f:ClearAllPoints()
         f:SetPoint(p[1], UIParent, p[2], p[3], p[4])
@@ -1542,8 +1589,8 @@ end
 local function OptionsMenu(owner)
     MenuUtil.CreateContextMenu(owner, function(_, root)
         for _, o in ipairs({ { "Minimap button", "minimap" }, { "Crafters on the world map", "mapPins" }, { "Glowing map pins", "glow" } }) do
-            root:CreateCheckbox(o[1], function() return CraftMarketDB[o[2]] ~= false end, function()
-                CraftMarketDB[o[2]] = CraftMarketDB[o[2]] == false
+            root:CreateCheckbox(o[1], function() return CraftMatchDB[o[2]] ~= false end, function()
+                CraftMatchDB[o[2]] = CraftMatchDB[o[2]] == false
                 UpdateMinimap()
                 Changed()
             end)
@@ -1615,7 +1662,114 @@ function req.Update()
     if not GetCurrentKeyBoardFocus() then Refresh() end
 end
 
+-- PEOPLE: your favourites and everyone you finished a craft with. Counts, stars and notes stay on
+-- your computer. The one thing other players get is the list of people you chose to recommend
+function req.Person(who)
+    local p = CraftMatchDB.people[who] or {}
+    CraftMatchDB.people[who] = p
+    return p
+end
+
+function req.Count(r)
+    local p, side = req.Person(r.who), r.dir == "out" and "bought" or "sold"
+    p[side], p.last = (p[side] or 0) + 1, time()
+    if side == "sold" then
+        table.insert(CraftMatchDB.sales, { at = time(), who = r.who, spell = r.spell, name = r.name, item = r.item, icon = r.icon, mats = r.mats, price = r.price })
+    end
+end
+
+-- RECOMMENDATIONS travel straight from the player who gives them, as an answer to a search:
+--   V first names   first = 1 starts a new list, 0 adds to it
+-- Players can only recommend someone they finished a craft with, and there is no way to send a bad review
+local MAX_RECS = 30
+req.shared = {} -- who got our list, and when
+
+function req.Recommend(who)
+    local p = req.Person(who)
+    if not p.bought and not p.sold then Say("you can recommend " .. Name(who) .. " after you finish a craft together.") return end
+    p.rec = not p.rec and UnitGUID("player") or nil
+    me.vouched = true
+    req.shared, req.tally = {}, nil
+    Refresh()
+end
+
+function req.Vouch(to)
+    if not me.vouched or GetTime() - (req.shared[to] or -999) < 600 then return end
+    req.shared[to] = GetTime()
+    local names, mine = {}, UnitGUID("player")
+    for who, p in pairs(CraftMatchDB.people) do
+        -- only the character that did the craft speaks for it, so your other characters don't count twice
+        if p.rec == mine then names[#names + 1] = who end
+    end
+    table.sort(names, function(a, b)
+        local x, y = CraftMatchDB.people[a].last or 0, CraftMatchDB.people[b].last or 0
+        if x ~= y then return x > y end
+        return a < b
+    end)
+    local first, line = 1, ""
+    for i = 1, math.min(#names, MAX_RECS) do
+        if #line + #names[i] > 220 then
+            req.Post(to, "V", first, line)
+            first, line = 0, ""
+        end
+        line = line .. (line ~= "" and "," or "") .. names[i]
+    end
+    req.Post(to, "V", first, line)
+end
+
+function req.Vouched(part, sender)
+    local recs = CraftMatchDB.recs
+    local from = recs[sender]
+    if part[2] == "1" or not from then
+        if not from then
+            local n, oldest = 0, nil
+            for who, r in pairs(recs) do
+                n = n + 1
+                if not oldest or r.at < recs[oldest].at then oldest = who end
+            end
+            if n >= 500 then recs[oldest] = nil end
+        end
+        from = { at = time(), names = {} }
+        recs[sender] = from
+    end
+    local have = {}
+    for _, who in ipairs(from.names) do have[who] = true end
+    for _, who in ipairs({ strsplit(",", part[3] or "") }) do
+        if who ~= "" and #who < 80 and who ~= sender and not have[who] and #from.names < MAX_RECS then
+            have[who] = true
+            from.names[#from.names + 1] = who
+        end
+    end
+    if #from.names == 0 then recs[sender] = nil end
+    req.tally = nil
+end
+
+function req.Recs(who)
+    if not req.tally then
+        req.tally = {}
+        local function add(name) req.tally[name] = (req.tally[name] or 0) + 1 end
+        for _, from in pairs(CraftMatchDB.recs) do
+            for _, name in ipairs(from.names) do add(name) end
+        end
+        for name, p in pairs(CraftMatchDB.people) do
+            if p.rec then add(name) end
+        end
+    end
+    local n = req.tally[who]
+    return n and "Recommended by " .. n .. (n == 1 and " player" or " players")
+end
+
+-- a few words about someone: what others say, and your own history with them
+function req.Known(who)
+    local p, words = CraftMatchDB.people[who] or {}, { req.Recs(who) }
+    if p.bought then words[#words + 1] = "you bought " .. p.bought end
+    if p.sold then words[#words + 1] = "you made " .. p.sold end
+    if p.rating then words[#words + 1] = "rated " .. p.rating .. "/5" end
+    return (table.concat(words, ", "):gsub("^%l", string.upper))
+end
+
 function req.Set(r, state, tell)
+    if state == "done" and r.state ~= "done" then req.Count(r) end
     r.state, r.changed, r.unseen = state, time(), tell or nil
     if req.toast and req.toast.r == r then req.toast:Hide() end -- an old pop-up must not offer an answer any more
     if tell then req.Notify(r) end
@@ -1742,9 +1896,9 @@ end
 
 -- NOTIFICATIONS: each way can be switched on or off
 req.WAYS = { { "chat", "Message in the chat box", MARK.letter }, { "popup", "Pop-up on the screen", MARK.ask }, { "sound", "Sound", MARK.bell }, { "minimap", "Icon at the minimap", MARK.map } }
-function req.On(way) return CraftMarketDB.notify[way] ~= false end
+function req.On(way) return CraftMatchDB.notify[way] ~= false end
 function req.Flip(way)
-    CraftMarketDB.notify[way] = not req.On(way)
+    CraftMatchDB.notify[way] = not req.On(way)
     UpdateMinimap()
     Changed()
 end
@@ -1840,7 +1994,7 @@ end
 function req.Show(dir)
     window = window or CreateWindow()
     window:Show()
-    req.side = dir or req.side
+    req.side = dir or (req.side == "in" or req.side == "out") and req.side or nil
     Go("requests")
 end
 
@@ -1879,6 +2033,7 @@ local function Row(p, i)
     row.status = Text(row, 66, -45, "", nil, 420)
     row.price = Text(row, 330, -8, "", "GameFontHighlightMedium", 160, COLOR.gold)
     row.terms = Text(row, 330, -27, "", nil, 160, COLOR.dim)
+    row.known = Text(row, 500, -51, "", "GameFontHighlightSmall", 258, COLOR.dim)
     row.main = Button(row, "", 500, -19, 88, function() req.Answer(row.r, row.r.state == "waiting" and "accepted" or "done") end, "main", 28, MARK.yes)
     row.no = Button(row, "", 594, -19, 80, function()
         local r = row.r
@@ -1901,6 +2056,262 @@ local function Row(p, i)
     return row
 end
 
+-- THE LEDGER: every craft you marked as Ready, kept until you remove it
+local function Column(parent, x, w)
+    local scroll = CreateFrame("ScrollFrame", nil, parent, "UIPanelScrollFrameTemplate")
+    scroll:SetPoint("TOPLEFT", x, -184)
+    scroll:SetSize(w, 374)
+    scroll.scrollBarHideable = true
+    local c = CreateFrame("Frame", nil, scroll)
+    c:SetSize(w, 1)
+    scroll:SetScrollChild(c)
+    c.rows = {}
+    return c
+end
+
+-- how the auction price moved in the last 30 days of your scans
+function req.Trend(item)
+    local days = item and CraftMatchDB.history[item]
+    local last = days and days[#days]
+    if not last then return end
+    for _, d in ipairs(days) do
+        if last.at - d.at <= 30 * 86400 then
+            if d == last then return end
+            local change = math.floor((last.price / d.price - 1) * 100 + 0.5)
+            return (change == 0 and "same as" or (change > 0 and "up " or "down ") .. math.abs(change) .. "% since") .. " " .. date("%d %b", d.at)
+        end
+    end
+end
+
+local function Market(item)
+    local price = item and AHPrice(item)
+    if not price then return end
+    local trend = req.Trend(item)
+    return Short(price) .. (trend and "(" .. trend .. ")" or "")
+end
+
+local function CraftRow(p, i)
+    local row = Panel(p.crafts, 0, -(i - 1) * 62, 312, 58)
+    row.icon = ItemIcon(row, 9, -13, 32)
+    row.title = Text(row, 50, -7, "", nil, 254)
+    row.sold = Text(row, 50, -24, "", "GameFontHighlightSmall", 254, COLOR.gold)
+    row.market = Text(row, 50, -40, "", "GameFontHighlightSmall", 254, COLOR.dim)
+    row:EnableMouse(true)
+    row:SetScript("OnEnter", function(self)
+        local c = self.craft
+        Tip(self, c.item, c.spell)
+        local days = c.item and CraftMatchDB.history[c.item] or {}
+        if #days > 0 then GameTooltip:AddLine("Auction house prices in your scans", 0.95, 0.79, 0.36) end
+        for n = math.max(1, #days - 6), #days do GameTooltip:AddDoubleLine(date("%d %b", days[n].at), Short(days[n].price), 1, 1, 1, 1, 1, 1) end
+        local mats = me.recipes[c.spell] and me.recipes[c.spell].mats or {}
+        if #mats > 0 then GameTooltip:AddLine("Materials", 0.95, 0.79, 0.36) end
+        for _, m in ipairs(mats) do GameTooltip:AddDoubleLine(m.qty .. "x " .. (C_Item.GetItemInfo(m.item) or "Loading..."), Market(m.item) or "No price yet", 1, 1, 1, 1, 1, 1) end
+        GameTooltip:Show()
+    end)
+    row:SetScript("OnLeave", function() GameTooltip:Hide() end)
+    p.crafts.rows[i] = row
+    return row
+end
+
+local function SaleRow(p, i)
+    local row = Panel(p.sales, 0, -(i - 1) * 50, 440, 46)
+    row.title = Text(row, 10, -8, "", nil, 226)
+    row.sub = Text(row, 10, -26, "", "GameFontHighlightSmall", 240, COLOR.dim)
+    row.price = RightText(row, 74, -15, "GameFontHighlightMedium", 116, COLOR.gold)
+    row.drop = Button(row, "Remove", 372, -11, 60, function(self)
+        if not self.sure then self.sure = true self:SetText("Sure?") return end
+        local all, p2 = CraftMatchDB.sales, CraftMatchDB.people[row.sale.who]
+        for n, s in ipairs(all) do
+            if s == row.sale then table.remove(all, n) break end
+        end
+        if p2 and p2.sold then p2.sold = p2.sold > 1 and p2.sold - 1 or nil end
+        Refresh()
+    end)
+    p.sales.rows[i] = row
+    return row
+end
+
+function req.BuildLedger(p)
+    local b = CreateFrame("Frame", nil, p)
+    b:SetAllPoints()
+    p.book, p.tiles = b, {}
+    for i, label in ipairs({ "Crafts sold", "Gold earned", "Most popular", "Earned you the most" }) do
+        local t = Panel(b, 16 + (i - 1) * 193, -98, 185, 54)
+        Text(t, 10, -9, label, "GameFontHighlightSmall", 165, COLOR.dim)
+        p.tiles[i] = Text(t, 10, -28, "", "GameFontHighlightMedium", 165, COLOR.gold)
+    end
+    Text(b, 16, -164, "Your crafts", "GameFontHighlightMedium")
+    Text(b, 340, -164, "Sales", "GameFontHighlightMedium")
+    p.more = RightText(b, 24, -166, "GameFontHighlightSmall", 240, COLOR.dim)
+    p.crafts, p.sales = Column(b, 16, 312), Column(b, 340, 440)
+    p.noCrafts = Text(b, 16, -192, "Price a craft in My shop to see it here.", nil, 300, COLOR.dim)
+    p.noSales = Text(b, 340, -192, "Accept a request and mark it as Ready to log your first sale.", nil, 440, COLOR.dim)
+    Text(b, 16, -566, "Gold is the agreed price, before material costs. Auction house prices come from your own scans.", "GameFontHighlightSmall", 764, COLOR.dim)
+end
+
+function req.DrawLedger(p)
+    local sales, crafts, by, earned = CraftMatchDB.sales, {}, {}, 0
+    local function craft(spell, name, item, icon)
+        if not by[spell] then
+            by[spell] = { spell = spell, name = name, item = item, icon = icon, sold = 0, earned = 0 }
+            crafts[#crafts + 1] = by[spell]
+        end
+        return by[spell]
+    end
+    for _, s in ipairs(sales) do
+        local c = craft(s.spell, s.name, s.item, s.icon)
+        c.sold, c.earned, earned = c.sold + 1, c.earned + (s.price or 0), earned + (s.price or 0)
+    end
+    for id in pairs(me.fees) do
+        if Priced(id) then craft(id, me.recipes[id].name, me.recipes[id].item, me.recipes[id].icon) end
+    end
+    table.sort(crafts, function(a, b)
+        if a.sold ~= b.sold then return a.sold > b.sold end
+        if a.earned ~= b.earned then return a.earned > b.earned end
+        if a.name ~= b.name then return a.name < b.name end
+        return a.spell < b.spell
+    end)
+    local best
+    for _, c in ipairs(crafts) do
+        if c.earned > (best and best.earned or 0) then best = c end
+    end
+    p.tiles[1]:SetText(#sales)
+    p.tiles[2]:SetText(earned > 0 and Short(earned) or "0")
+    p.tiles[3]:SetText(#sales > 0 and crafts[1].name or "-")
+    p.tiles[4]:SetText(best and best.name or "-")
+    for i, c in ipairs(crafts) do
+        local row = p.crafts.rows[i] or CraftRow(p, i)
+        local title, icon, quality = ItemLook(c.item, c.name, c.icon)
+        row.craft = c
+        row.icon:Look(icon, quality)
+        row.title:SetText(title)
+        row.sold:SetText(c.sold > 0 and "Sold " .. c.sold .. ", earned " .. Short(c.earned) or "None sold yet")
+        local market = Market(c.item)
+        row.market:SetText(market and "Auction house: " .. market or "No auction house price yet")
+        row:Show()
+    end
+    for i = #crafts + 1, #p.crafts.rows do p.crafts.rows[i]:Hide() end
+    p.crafts:SetHeight(math.max(#crafts * 62, 1))
+    local shown = math.min(#sales, 100)
+    for i = 1, shown do
+        local s, row = sales[#sales + 1 - i], p.sales.rows[i] or SaleRow(p, i)
+        row.sale = s
+        row.title:SetText((ItemLook(s.item, s.name, s.icon)))
+        row.sub:SetText(date("%d %b %Y", s.at) .. " - " .. Name(s.who) .. (s.mats and " - your mats" or " - their mats"))
+        row.price:SetText(Short(s.price))
+        row.drop.sure = nil
+        row.drop:SetText("Remove")
+        row:Show()
+    end
+    for i = shown + 1, #p.sales.rows do p.sales.rows[i]:Hide() end
+    p.sales:SetHeight(math.max(shown * 50, 1))
+    p.more:SetText(#sales > 100 and "Latest 100 of " .. #sales or "")
+    p.noCrafts:SetShown(#crafts == 0)
+    p.noSales:SetShown(#sales == 0)
+    p.empty:Hide()
+end
+
+local function PersonRow(p, i)
+    local row = Panel(p.crowd, 0, -(i - 1) * 72, 764, 66)
+    row.name = Text(row, 14, -9, "", "GameFontHighlightMedium", 268)
+    row.stats = Text(row, 14, -29, "", nil, 268)
+    row.last = Text(row, 14, -46, "", "GameFontHighlightSmall", 268, COLOR.dim)
+    row.stars = {}
+    for n = 1, 5 do
+        local b = CreateFrame("Button", nil, row)
+        b:SetPoint("TOPLEFT", 290 + (n - 1) * 22, -7)
+        b:SetSize(20, 20)
+        b.face = Icon(b, 1, -1, 18)
+        b.face:SetTexture(MARK.star)
+        -- clicking the star you already gave takes the rating away
+        b:SetScript("OnClick", function()
+            local person = req.Person(row.who)
+            person.rating = person.rating ~= n and n or nil
+            Refresh()
+        end)
+        row.stars[n] = b
+    end
+    row.rated = Text(row, 404, -12, "", "GameFontHighlightSmall", 54, COLOR.dim)
+    row.note = Box(row, 290, -35, 164, 60, "Private note", function(self, userInput)
+        if userInput then req.Person(row.who).note = self:GetText() ~= "" and self:GetText() or nil end
+    end)
+    row.fav = Button(row, "", 462, -7, 96, function()
+        CraftMatchDB.favs[row.who] = not CraftMatchDB.favs[row.who] or nil
+        Changed()
+    end, nil, 24, MARK.star)
+    row.rec = Button(row, "", 562, -7, 96, function() req.Recommend(row.who) end)
+    row.rec:HookScript("OnEnter", function(self)
+        GameTooltip:SetOwner(self, "ANCHOR_TOP")
+        GameTooltip:AddLine("Other players see how many people recommend someone. Your stars and note stay private.", 1, 1, 1, true)
+        GameTooltip:Show()
+    end)
+    row.rec:HookScript("OnLeave", function() GameTooltip:Hide() end)
+    Button(row, "Whisper", 662, -7, 96, function() WhisperTo(row.who, "Hi! ") end)
+    row.crafts = Button(row, "See crafts", 462, -35, 96, function()
+        local who = row.who
+        for _, l in pairs(found) do
+            if l.who == who then OpenCrafter(who) return end
+        end
+        Say("no crafts from " .. Name(who) .. " in your last search. Search again to see if they're online.")
+    end)
+    row.drop = Button(row, "Remove", 662, -35, 96, function(self)
+        -- this also deletes the counts, stars and note, so it takes a second click
+        if not self.sure then self.sure = true self:SetText("Click again") return end
+        CraftMatchDB.favs[row.who], CraftMatchDB.people[row.who] = nil, nil
+        req.shared, req.tally = {}, nil
+        Changed()
+    end)
+    p.faces[i] = row
+    return row
+end
+
+function req.DrawPeople(p)
+    local list, seen = {}, {}
+    for _, from in ipairs({ CraftMatchDB.favs, CraftMatchDB.people }) do
+        for who in pairs(from) do
+            if not seen[who] then seen[who] = true list[#list + 1] = who end
+        end
+    end
+    local favs, people = CraftMatchDB.favs, CraftMatchDB.people
+    table.sort(list, function(a, b)
+        if (favs[a] or false) ~= (favs[b] or false) then return favs[a] or false end
+        local x, y = people[a] and people[a].last or 0, people[b] and people[b].last or 0
+        if x ~= y then return x > y end
+        return a < b
+    end)
+    for i, who in ipairs(list) do
+        local row, t = p.faces[i] or PersonRow(p, i), people[who] or {}
+        row.who = who
+        row.name:SetText(Name(who))
+        row.stats:SetText(t.bought and t.sold and "You bought " .. t.bought .. " and made them " .. t.sold
+            or t.bought and "You bought " .. t.bought .. (t.bought == 1 and " craft" or " crafts")
+            or t.sold and "You made them " .. t.sold .. (t.sold == 1 and " craft" or " crafts") or "No finished requests yet")
+        local said = req.Recs(who)
+        row.last:SetText((said or "") .. (said and t.last and ", last craft " or t.last and "Last craft " or "") .. (t.last and date("%d %b %Y", t.last) or ""))
+        row.rec:SetOn(t.rec and true or false)
+        row.rec:SetText(t.rec and "Recommended" or "Recommend")
+        row.rec:SetAlpha((t.bought or t.sold) and 1 or 0.45)
+        for n, b in ipairs(row.stars) do
+            local lit = n <= (t.rating or 0)
+            b.face:SetDesaturated(not lit)
+            b.face:SetAlpha(lit and 1 or 0.35)
+        end
+        row.rated:SetText(t.rating and t.rating .. " out of 5" or "Not rated")
+        if row.note:GetText() ~= (t.note or "") then row.note:SetText(t.note or "") end
+        row.fav:SetOn(favs[who] and true or false)
+        row.fav:SetText(favs[who] and "Favourited" or "Favourite")
+        row.drop.sure = nil
+        row.drop:SetText("Remove")
+        row:Show()
+    end
+    for i = #list + 1, #p.faces do p.faces[i]:Hide() end
+    p.crowd:SetHeight(math.max(#list * 72, 1))
+    p.empty:SetShown(#list == 0)
+    p.empty.title:SetText("Nobody here yet")
+    p.empty.line:SetText("Favourite a crafter or finish a request with someone, and they'll show up here.")
+    p.empty.go:SetText("Find a crafter")
+end
+
 function req.Draw()
     local p, list = window.requests, {}
     if not req.side then
@@ -1908,6 +2319,12 @@ function req.Draw()
         for _, r in ipairs(me.requests) do out = out or r.dir == "out" end
         req.side = (req.Attention("in") > 0 or (not out and PricedCount() > 0)) and "in" or "out"
     end
+    local people, ledger = req.side == "people", req.side == "ledger"
+    p.scroll:SetShown(not people and not ledger)
+    p.book:SetShown(ledger)
+    p.ledger:SetOn(ledger)
+    p.folk:SetShown(people)
+    p.people:SetOn(people)
     for _, r in ipairs(me.requests) do
         if r.dir == req.side then
             list[#list + 1] = r
@@ -1927,6 +2344,12 @@ function req.Draw()
         p[dir]:SetOn(req.side == dir)
         p[dir]:SetText(n > 0 and label .. " (" .. n .. ")" or label)
     end
+    if people or ledger then
+        p.clear:Hide()
+        if people then req.DrawPeople(p) else req.DrawLedger(p) end
+        UpdateMinimap()
+        return
+    end
     local finished = false
     for i, r in ipairs(list) do
         local row = p.rows[i] or Row(p, i)
@@ -1935,6 +2358,7 @@ function req.Draw()
         row.icon:Look(icon, quality)
         row.title:SetText(title)
         row.who:SetText(Name(r.who) .. (r.zone and " - " .. r.zone or ""))
+        row.known:SetText(req.Known(r.who))
         row.status:SetText(Status(r))
         row.price:SetText(Short(r.price))
         row.terms:SetText(r.saw and Open(r) and BAD .. "They saw " .. Short(r.saw) .. "|r" or Terms(r))
@@ -1962,9 +2386,11 @@ end
 
 function req.Build(p)
     p.rows = {}
-    p["in"] = Button(p, "", 16, -58, 170, function() req.side = "in" Refresh() end, nil, 28, MARK.shop)
-    p.out = Button(p, "", 192, -58, 170, function() req.side = "out" Refresh() end, nil, 28, MARK.ask)
-    p.clear = Button(p, "Clear finished", 502, -58, 136, function()
+    p["in"] = Button(p, "", 16, -58, 150, function() req.side = "in" Refresh() end, nil, 28, MARK.shop)
+    p.out = Button(p, "", 172, -58, 146, function() req.side = "out" Refresh() end, nil, 28, MARK.ask)
+    p.people = Button(p, "People", 324, -58, 92, function() req.side = "people" Refresh() end, nil, 28, MARK.star)
+    p.ledger = Button(p, "Ledger", 422, -58, 92, function() req.side = "ledger" Refresh() end, nil, 28, MARK.coins)
+    p.clear = Button(p, "Clear finished", 522, -58, 116, function()
         for i = #me.requests, 1, -1 do
             local r = me.requests[i]
             if r.dir == req.side and not Open(r) then table.remove(me.requests, i) end
@@ -1979,6 +2405,19 @@ function req.Build(p)
     p.content = CreateFrame("Frame", nil, scroll)
     p.content:SetSize(764, 1)
     scroll:SetScrollChild(p.content)
+    p.scroll = scroll
+    req.BuildLedger(p)
+    p.faces = {}
+    p.folk = CreateFrame("Frame", nil, p)
+    p.folk:SetAllPoints()
+    Text(p.folk, 16, -98, "Your stars and notes are private. Other players only see how many people recommend someone.", "GameFontHighlightSmall", 764, COLOR.dim)
+    local crowd = CreateFrame("ScrollFrame", nil, p.folk, "UIPanelScrollFrameTemplate")
+    crowd:SetPoint("TOPLEFT", 16, -118)
+    crowd:SetSize(764, 464)
+    crowd.scrollBarHideable = true
+    p.crowd = CreateFrame("Frame", nil, crowd)
+    p.crowd:SetSize(764, 1)
+    crowd:SetScrollChild(p.crowd)
     local e = CreateFrame("Frame", nil, p)
     p.empty = e
     e:SetPoint("TOPLEFT", 16, -230)
@@ -2252,7 +2691,8 @@ local function BuildBuyer(page)
 
     local d = Detail(r, -136, 448, -140)
     b.detail = d
-    d.turn = Text(d, 66, -50, "", nil, 284, COLOR.dim)
+    d.turn = Text(d, 66, -48, "", nil, 284, COLOR.dim)
+    d.known = Text(d, 66, -62, "", "GameFontHighlightSmall", 284, COLOR.gold)
     for i, label in ipairs({ "I bring the mats", "Mats included" }) do
         local p = Panel(d, i == 1 and 14 or 186, -76, 164, 52)
         Paint(p, COLOR.field, COLOR.field)
@@ -2281,7 +2721,7 @@ local function BuildBuyer(page)
     d.map = Button(d, "Show on map", 143, -408, 108, function() ShowOnMap(d.listing) end, nil, 26, MARK.map)
     d.fav = Button(d, "", 256, -408, 94, function()
         local who = d.listing.who
-        CraftMarketDB.favs[who] = not CraftMarketDB.favs[who] or nil
+        CraftMatchDB.favs[who] = not CraftMatchDB.favs[who] or nil
         Refresh()
         UpdatePins()
     end, nil, 26, MARK.star)
@@ -2342,15 +2782,15 @@ local function BuildCrafter(page, sync)
         c.fade:Play()
     end)
     local all = Button(w, "", 264, -150, 142, function()
-        CraftMarketDB.showAll = not CraftMarketDB.showAll
+        CraftMatchDB.showAll = not CraftMatchDB.showAll
         Changed()
     end, nil, nil, MARK.list)
     sync[#sync + 1] = function()
         c.turn:SetText("Usually takes: " .. (TURN[me.turn or 0] or "not set"))
         spot:SetOn(me.shareSpot ~= false)
         spot:SetText("Share my map spot: " .. (me.shareSpot ~= false and "on" or "off"))
-        all:SetOn(CraftMarketDB.showAll and true or false)
-        all:SetText("All recipes: " .. (CraftMarketDB.showAll and "on" or "off"))
+        all:SetOn(CraftMatchDB.showAll and true or false)
+        all:SetText("All recipes: " .. (CraftMatchDB.showAll and "on" or "off"))
     end
     c.list = List(w, -180, 404, 50)
     c.empty = Text(w, 16, -196, "", nil, nil, COLOR.dim)
@@ -2378,7 +2818,27 @@ local function BuildCrafter(page, sync)
         fee.mats[item] = v
         UpdateTotal()
     end
+    -- fills in every material at its auction price; ones we have no price for are left alone
+    d.fromAH = Button(d, "Use AH prices", 252, -130, 98, function()
+        local fee, mats, found = Fee(), me.recipes[selected.crafter].mats or {}, 0
+        fee.mats = fee.mats or {}
+        for _, m in ipairs(mats) do
+            local each = AHPrice(m.item)
+            if each then fee.mats[m.item], found = each * m.qty, found + 1 end
+        end
+        if found == 0 then Say("no auction prices for these materials yet. Scan the auction house first.")
+        elseif found < #mats then Say("filled in " .. found .. " of " .. #mats .. " materials from " .. ScanNote(mats) .. ". There's no auction price for the rest, so set those yourself.")
+        else Say("material prices filled in from " .. ScanNote(mats) .. ". Your markup is added on top.") end
+        Refresh()
+    end, nil, 22)
+    d.fromAH:HookScript("OnEnter", function(self)
+        GameTooltip:SetOwner(self, "ANCHOR_TOP")
+        GameTooltip:AddLine("Fills in each material's price from " .. (ScanNote(me.recipes[selected.crafter].mats) or "your latest auction house scan") .. ".\nPrices may have changed since then. This replaces prices you typed in.", 1, 1, 1)
+        GameTooltip:Show()
+    end)
+    d.fromAH:HookScript("OnLeave", function() GameTooltip:Hide() end)
     d.suggest = Text(d, 14, -394, "", "GameFontHighlightSmall", 336, COLOR.dim)
+    d.scanNote = Text(d, 14, -410, "", "GameFontHighlightSmall", 340, COLOR.dim)
 end
 
 local function BuildShopping(p)
@@ -2396,12 +2856,11 @@ function CreateWindow()
     f:SetPoint("CENTER")
     f:SetFrameStrata("HIGH")
     Movable(f, "pos")
-    _G.CraftMarketFrame = f
+    _G.CraftMatchFrame = f
     f.sync, f.tabs = {}, {} -- sync redraws settings that can also be changed on the options page
-    tinsert(UISpecialFrames, "CraftMarketFrame")
+    tinsert(UISpecialFrames, "CraftMatchFrame")
     Icon(f, 14, -10, 26):SetTexture(LOGO)
-    Text(f, 48, -8, "CraftMarket", "GameFontHighlightLarge")
-    Text(f, 48, -26, "Forever", nil, nil, COLOR.gold)
+    Text(f, 46, -16, NAME, "GameFontHighlightLarge")
     for _, t in ipairs({ { "home", "Home", 146, 66, MARK.home }, { "buyer", "Find a crafter", 214, 116, MARK.find }, { "crafter", "My shop", 332, 86, MARK.shop },
         { "requests", "Requests", 420, 116, MARK.ask }, { "shopping", "Shopping list", 538, 140, MARK.list } }) do
         local key = t[1]
@@ -2447,7 +2906,7 @@ end
 
 -- window size from the options page
 local function SetWindowScale(scale)
-    CraftMarketDB.scale = scale
+    CraftMatchDB.scale = scale
     if window then window:SetScale(scale) end
     if small then small:SetScale(scale) end
 end
@@ -2461,7 +2920,7 @@ end
 
 function UpdateMinimap()
     if not mini then
-        mini = CreateFrame("Button", "CraftMarketMinimapButton", Minimap)
+        mini = CreateFrame("Button", "CraftMatchMinimapButton", Minimap)
         mini:SetSize(31, 31)
         mini:SetFrameStrata("MEDIUM")
         mini:SetFrameLevel(8)
@@ -2474,7 +2933,7 @@ function UpdateMinimap()
         border:SetPoint("TOPLEFT")
         border:SetTexture("Interface\\Minimap\\MiniMap-TrackingBorder")
         local function Place()
-            local a, radius = CraftMarketDB.angle or 3.9, Minimap:GetWidth() / 2 + 6
+            local a, radius = CraftMatchDB.angle or 3.9, Minimap:GetWidth() / 2 + 6
             mini:ClearAllPoints()
             mini:SetPoint("CENTER", Minimap, "CENTER", math.cos(a) * radius, math.sin(a) * radius)
         end
@@ -2484,7 +2943,7 @@ function UpdateMinimap()
                 local x, y = GetCursorPosition()
                 local cx, cy = Minimap:GetCenter()
                 local scale = Minimap:GetEffectiveScale()
-                CraftMarketDB.angle = math.atan2(y / scale - cy, x / scale - cx)
+                CraftMatchDB.angle = math.atan2(y / scale - cy, x / scale - cx)
                 Place()
             end)
         end)
@@ -2519,13 +2978,13 @@ function UpdateMinimap()
     end
     -- with the button hidden, it still appears while something needs you, if you chose that kind of notification
     local n = me and req.On("minimap") and req.Attention() or 0
-    mini:SetShown(CraftMarketDB.minimap ~= false or n > 0)
+    mini:SetShown(CraftMatchDB.minimap ~= false or n > 0)
     mini.alert:SetShown(n > 0)
     mini.count:SetText(n > 0 and n or "")
     if n > 0 then mini.pulse:Play() else mini.pulse:Stop() end
 end
 
--- the page under Options > AddOns > CraftMarket Forever
+-- the page under Options > AddOns > CraftMatch
 local function CreateOptions()
     if options or not (Settings and Settings.RegisterCanvasLayoutCategory) then return end
     options = CreateFrame("Frame")
@@ -2556,7 +3015,7 @@ local function CreateOptions()
         Text(options, x + 4, y - 8, label, "GameFontNormal")
         y = y - 28
     end
-    local function Account() return CraftMarketDB end
+    local function Account() return CraftMatchDB end
     local function Character() return me end
     Heading("Display (all characters)")
     Check("Show the minimap button", Account, "minimap", true)
@@ -2587,7 +3046,7 @@ local function CreateOptions()
     end)
     Button(options, "Open " .. NAME, 20, y - 46, 220, function()
         if SettingsPanel and HideUIPanel then HideUIPanel(SettingsPanel) end
-        if not window or not window:IsShown() then SlashCmdList["CRAFTMARKET"]("") end
+        if not window or not window:IsShown() then SlashCmdList["CRAFTMATCH"]("") end
     end)
     -- second column
     x, y = 346, -60
@@ -2603,7 +3062,7 @@ local function CreateOptions()
     end
     function options.sync()
         for _, check in ipairs(checks) do check() end
-        size:SetValue((CraftMarketDB.scale or 1) * 100)
+        size:SetValue((CraftMatchDB.scale or 1) * 100)
         turn:SetText("Usually takes: " .. (TURN[me.turn or 0] or "not set"))
     end
     options:SetScript("OnShow", options.sync)
@@ -2612,11 +3071,13 @@ local function CreateOptions()
     Settings.RegisterAddOnCategory(options.category)
 end
 
-SLASH_CRAFTMARKET1 = "/craftmarket"
-SLASH_CRAFTMARKET2 = "/cm"
-SlashCmdList["CRAFTMARKET"] = function(arg)
+SLASH_CRAFTMATCH1 = "/craftmatch"
+SLASH_CRAFTMATCH2 = "/cm"
+SlashCmdList["CRAFTMATCH"] = function(arg)
     if arg == "list" then OpenShop() return end
     if arg == "requests" then req.Show(req.Attention("in") > 0 and "in" or nil) return end
+    if arg == "ledger" then req.Show("ledger") return end
+    if arg == "people" then req.Show("people") return end
     if arg == "options" and options then OpenOptions() return end
     if arg == "mats" then
         local total, with = 0, 0
@@ -2664,12 +3125,19 @@ events:SetScript("OnEvent", function(_, event, prefix, msg, _, sender)
         return
     end
     if event == "PLAYER_LOGIN" then
-        CraftMarketDB = CraftMarketDB or {}
-        CraftMarketDB.chars = CraftMarketDB.chars or {}
-        CraftMarketDB.ah = CraftMarketDB.ah or {}
-        CraftMarketDB.favs = CraftMarketDB.favs or {}
-        CraftMarketDB.notify = CraftMarketDB.notify or {}
-        CraftMarketDB.mapHide = CraftMarketDB.mapHide or {}
+        CraftMatchDB = CraftMatchDB or {}
+        CraftMatchDB.chars = CraftMatchDB.chars or {}
+        CraftMatchDB.ah = CraftMatchDB.ah or {}
+        CraftMatchDB.favs = CraftMatchDB.favs or {}
+        CraftMatchDB.people = CraftMatchDB.people or {}
+        CraftMatchDB.sales = CraftMatchDB.sales or {}
+        CraftMatchDB.history = CraftMatchDB.history or {}
+        CraftMatchDB.recs = CraftMatchDB.recs or {}
+        for who, from in pairs(CraftMatchDB.recs) do
+            if time() - from.at > 60 * 86400 then CraftMatchDB.recs[who] = nil end
+        end
+        CraftMatchDB.notify = CraftMatchDB.notify or {}
+        CraftMatchDB.mapHide = CraftMatchDB.mapHide or {}
         C_ChatInfo.RegisterAddonMessagePrefix(PREFIX)
         C_Timer.After(10, function() JoinTemporaryChannel(CHANNEL) end)
         -- send replies slowly so the game doesn't drop them
@@ -2684,8 +3152,8 @@ events:SetScript("OnEvent", function(_, event, prefix, msg, _, sender)
             hooksecurefunc(WorldMapFrame, "OnMapChanged", UpdatePins)
         end
         local key = UnitGUID("player")
-        me = CraftMarketDB.chars[key] or { recipes = {}, fees = {} }
-        CraftMarketDB.chars[key] = me
+        me = CraftMatchDB.chars[key] or { recipes = {}, fees = {} }
+        CraftMatchDB.chars[key] = me
         me.shop = me.shop or {}
         me.mapProfs = me.mapProfs or {}
         me.requests = me.requests or {}
@@ -2701,7 +3169,7 @@ events:SetScript("OnEvent", function(_, event, prefix, msg, _, sender)
         for _, f in pairs(me.fees) do
             if f.own or f.incl or f.mats then saved = saved + 1 end
         end
-        print(NAME .. " 0.14.0 loaded. Saved fees found: " .. saved .. ". Type /cm to open it.")
+        print(NAME .. " 0.15.0 loaded. Saved fees found: " .. saved .. ". Type /cm to open it.")
         return
     end
     if not me then return end
